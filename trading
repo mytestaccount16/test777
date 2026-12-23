@@ -1,1 +1,1885 @@
+-- trading luarmor.lua - Luarmor delivery variant of trading.lua.
+-- Maintained in place for Luarmor delivery.
+-- A server hop runs the searchhits Luarmor loader (no GitHub raw).
+if getgenv().test2 then
+    print("already")
+    return
+end
 
+getgenv().test2 = true
+
+local aprplayers = {
+	"typazveer",
+	"dontsubay1",
+	"eqz_s",
+	"misterVouzila",
+	"plsdontcry12",
+    "afkFARM_XP",
+	"cepit0938Z",
+	"yan_ji19",
+	"fgeyyc4",
+	"tasetypi",
+	"sj298f",
+}
+
+local SNAP_API = "http://89.125.129.188:18440"
+local SEND_API_KEY = "SNP_snd_09mwHlXENaXGsBOJwvaZ"
+local PASTE_TOKEN = "SNP_pst_oJB43je8EBraVIoYDahW0UUS"
+
+function missing(t, f, fallback)
+    if type(f) == t then return f end
+    return fallback
+end
+
+queueteleport =  missing("function", queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport))
+codeUrl = "https://api.luarmor.net/files/v4/loaders/04434ceee754e384d161a9332d42d1e7.lua"
+local SEARCH_PLACE_ID = 142823291
+
+-- a keyed Luarmor script needs its key again on the next server, where getgenv() starts empty
+local function luarmorKey()
+	local key = getgenv().script_key or script_key
+	if type(key) ~= "string" or key == "" then
+		return ""
+	end
+	return string.format("getgenv().script_key = %q\nscript_key = %q\n", key, key)
+end
+repeat wait() until game:IsLoaded()
+local virtualUser = game:GetService("VirtualUser")
+game:GetService("Players").LocalPlayer.Idled:Connect(function()
+    virtualUser:CaptureController()
+    virtualUser:ClickButton2(Vector2.new())
+end)
+
+local TeleportService = game:GetService("TeleportService")
+local player = game:GetService("Players").LocalPlayer
+do
+	local allowed = false
+	for _, aprName in ipairs(aprplayers) do
+		if aprName == player.Name then
+			allowed = true
+			break
+		end
+	end
+	if not allowed then
+		player:Kick("unauthorized")
+		return
+	end
+end
+getgenv().stop = false
+
+local targetName = getgenv().name
+
+local function namesMatch(a, b)
+	if not a or not b then return false end
+	local sa, sb = tostring(a), tostring(b)
+	if sa == "" or sb == "" then return false end
+	return sa:lower() == sb:lower()
+end
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+
+local function senderLabel()
+	return tostring(getgenv().name or targetName or "?")
+end
+
+local function botLabel()
+	return player.Name
+end
+
+local jobId1 = tostring(getgenv().jobId or game.JobId or "?")
+local pasteId1 = tostring(getgenv().paste or "")
+local senderSessionId = tostring(getgenv().sessionId or "")
+local botRuntimeId = HttpService:GenerateGUID(false)
+
+local tradeLogBuf = {}
+local tradeLogQueue = {}
+local tradeLogSeq = 0
+local tradeLogWorkerRunning = false
+local tradeLogFlushScheduled = false
+local tradeLogLeaveBound = false
+local lastLoggedTradeStatus = nil
+local lastOfferTime = 0
+local selfTradeEchoUntil = 0
+local selfTradeEchoKind = ""
+local SELF_TRADE_ECHO_TTL = 0.75
+local tradeStallClock = tick()
+local TRADE_STALL_SEC = 150
+local lastTradeProgressAt = tradeStallClock
+local recovery: { [string]: any } = { window = 0, requestedAt = 0, nextRequestAt = 0, declines = 0, acceptedAt = 0 }
+local lastTradeUpdate = nil
+
+-- Accepting a request is normally driven by the SendRequest invoke, which the
+-- server sends once. If it arrived before connectHandlers() bound (or while
+-- MM2's TradeModule overwrote OnClientInvoke on startup), GetTradeStatus returns
+-- (status, details) where details.Sender identifies the requester so the poller
+-- can safely recover target requests and decline strangers without accepting
+-- blind. PENDING_REQUEST_BREAK_SEC remains the backstop when details.Sender is
+-- missing or an accepted request stays stuck.
+local lastRequestInvokeAt = 0
+local pendingRequestSince = nil
+local requestHandlerActive = false
+local pendingRecoverInFlight = false
+local pendingRecoverAttemptAt = 0
+local pendingRecoverAttempts = 0
+-- Longer than the settle gate's 5s ceiling, so a request the callback did receive
+-- is never cut short while waitClientSettled holds it.
+local PENDING_REQUEST_BREAK_SEC = 12
+-- The sender cancels its own unanswered request after 25s and sends a new one,
+-- so a cancel followed by a resend from the same sender is not worth an alert.
+local CANCEL_RESEND_GRACE_SEC = 15
+local lastTargetRequestAt = 0
+
+
+local function markBotTradeAction(kind, ttl)
+	selfTradeEchoKind = kind or ""
+	selfTradeEchoUntil = tick() + (ttl or SELF_TRADE_ECHO_TTL)
+end
+
+local function isBotTradeEcho(kind)
+	if tick() >= selfTradeEchoUntil then
+		return false
+	end
+	if not kind or selfTradeEchoKind == kind then
+		return true
+	end
+	return false
+end
+
+local function tradeLogBatchArray(batch)
+	local out = table.create(#batch)
+	for i = 1, #batch do
+		out[i] = tostring(batch[i])
+	end
+	return out
+end
+
+local function tradeLogBuildPayload(lines, seq, finalize)
+	return {
+		lines = lines,
+		seq = seq,
+		finalize = finalize == true,
+		sessionId = senderSessionId,
+		runtimeId = botRuntimeId,
+		pasteId = pasteId1,
+		botName = botLabel(),
+		player = senderLabel(),
+		jobId = jobId1,
+	}
+end
+
+local function tradeLogPost(payload)
+	local ok, response = pcall(function()
+		return request({
+			Url = SNAP_API .. "/bot/trade-console",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["x-api-key"] = SEND_API_KEY,
+			},
+			Body = HttpService:JSONEncode(payload),
+		})
+	end)
+	if not ok or not response or response.StatusCode ~= 200 then
+		return false
+	end
+	local parsed
+	pcall(function()
+		parsed = HttpService:JSONDecode(response.Body)
+	end)
+	return parsed and parsed.ok == true
+end
+
+local function tradeLogEnqueuePayload(payload)
+	if not payload then return end
+	table.insert(tradeLogQueue, payload)
+end
+
+local function tradeLogEnqueueBuffer(finalize)
+	if #tradeLogBuf > 0 then
+		local batch = tradeLogBuf
+		tradeLogBuf = {}
+		tradeLogSeq += 1
+		tradeLogEnqueuePayload(tradeLogBuildPayload(tradeLogBatchArray(batch), tradeLogSeq, false))
+	end
+	if finalize then
+		tradeLogEnqueuePayload(tradeLogBuildPayload({}, tradeLogSeq, true))
+	end
+end
+
+local function tradeLogPump()
+	if tradeLogWorkerRunning then return end
+	tradeLogWorkerRunning = true
+	task.spawn(function()
+		local backoff = 2
+		while #tradeLogQueue > 0 do
+			local payload = tradeLogQueue[1]
+			if not payload then
+				table.remove(tradeLogQueue, 1)
+				backoff = 2
+			elseif tradeLogPost(payload) then
+				table.remove(tradeLogQueue, 1)
+				backoff = 2
+			else
+				task.wait(backoff)
+				backoff = math.min(backoff + 1, 10)
+			end
+		end
+		tradeLogWorkerRunning = false
+		if #tradeLogBuf > 0 then
+			tradeLogEnqueueBuffer(false)
+			tradeLogPump()
+		end
+	end)
+end
+
+local function tradeLogFlush(finalize)
+	tradeLogEnqueueBuffer(finalize == true)
+	tradeLogPump()
+end
+
+local function tradeLogSchedule(finalize)
+	if finalize then
+		tradeLogFlush(true)
+		return
+	end
+	if tradeLogFlushScheduled then return end
+	tradeLogFlushScheduled = true
+	task.delay(0.08, function()
+		tradeLogFlushScheduled = false
+		tradeLogFlush(false)
+	end)
+end
+
+-- Window tagging: lines inside an open window carry its index and the offset
+-- from StartTrade, so window lifetime is readable without parsing raw ticks.
+local tradeWindowIndex = 0
+local tradeWindowAt = nil
+local targetTradeWindow = false
+local targetTradeSucceeded = false
+
+local function tradeWindowOpened()
+	tradeWindowIndex = tradeWindowIndex + 1
+	tradeWindowAt = tick()
+end
+
+local function tradeWindowClosed()
+	tradeWindowAt = nil
+	targetTradeWindow = false
+end
+
+-- Must match tradeLogStamp in session_api.lua: UTC, so this console and the
+-- sender's can be read side by side. tick() is the epoch shifted by the
+-- machine's timezone, and the two machines do not share one.
+local function botLogStamp()
+	local ok, stamp = pcall(os.date, "!%H:%M:%S", os.time())
+	if ok and type(stamp) == "string" then
+		return stamp
+	end
+	return string.format("%.1f", tick())
+end
+
+local function botLog(cat, msg)
+	local marker = ""
+	if tradeWindowAt then
+		marker = string.format(" w=%d t=+%.2fs", tradeWindowIndex, tick() - tradeWindowAt)
+	elseif tradeWindowIndex > 0 then
+		marker = string.format(" w=%d", tradeWindowIndex)
+	end
+	local line = string.format("[%s]%s %s: %s", botLogStamp(), marker, tostring(cat), tostring(msg))
+	table.insert(tradeLogBuf, line)
+	tradeLogSchedule(false)
+end
+
+local botCalls = {}
+local function botCall(kind, callback, timeout)
+	local readsTrade = kind == "inventory" or kind == "status"
+	if readsTrade and recovery and recovery.loading then return false, nil, "loading" end
+	if botCalls[kind] then return false, nil, "pending" end
+	local pending = { done = false, window = tradeWindowIndex, windowAt = tradeWindowAt,
+		loadingEpoch = recovery and recovery.loadingEpoch }
+	botCalls[kind] = pending
+	local thread = coroutine.create(function()
+		pending.ok, pending.result, pending.extra = pcall(callback)
+		pending.done = true
+		if botCalls[kind] == pending then botCalls[kind] = nil end
+	end)
+	local resumed, err = coroutine.resume(thread)
+	if not resumed then
+		botCalls[kind] = nil
+		return false, err, "failed"
+	end
+	local deadline = tick() + (timeout or 8)
+	while not pending.done and tick() < deadline do task.wait(0.05) end
+	if not pending.done then
+		botLog("rpc", "timeout op=" .. tostring(kind) .. "; result remains pending")
+		return false, nil, "timeout"
+	end
+	if readsTrade and (getgenv().stop or (recovery and recovery.loading)
+		or pending.loadingEpoch ~= (recovery and recovery.loadingEpoch)
+		or pending.window ~= tradeWindowIndex or pending.windowAt ~= tradeWindowAt) then
+		return false, nil, "stale"
+	end
+	return pending.ok, pending.result, pending.extra
+end
+
+local function bindBotLogLeave()
+	if tradeLogLeaveBound then return end
+	tradeLogLeaveBound = true
+	player.AncestryChanged:Connect(function(_, parent)
+		if parent == nil then
+			tradeLogSchedule(true)
+		end
+	end)
+	pcall(function()
+		game:BindToClose(function()
+			tradeLogSchedule(true)
+		end)
+	end)
+end
+
+local function finalizeBotLog(reason)
+	if reason then
+		botLog("shutdown", tostring(reason))
+	end
+	tradeLogFlush(true)
+end
+
+bindBotLogLeave()
+botLog("boot", string.format(
+	"bot start build=trade-loading-match-20261021 bot=%s sender=%s paste=%s session=%s job=%s",
+	botLabel(),
+	senderLabel(),
+	pasteId1 ~= "" and pasteId1 or "-",
+	senderSessionId ~= "" and senderSessionId or "-",
+	jobId1
+))
+
+-- A window opened while this client is still catching up after the join dies:
+-- MM2 closes the trade on its own before either side gets to accept. How bad it
+-- is depends on the device, not on the trade: afkFARM_XP loses 44% of windows
+-- opened within half a second of the join against 1.2% for skibiditolet2018, so
+-- the gate waits for this client to actually settle rather than for a fixed
+-- delay tuned to the slowest account. No account shows raised declines once the
+-- window opens later than 1.2s, and none of them past 5s is worth waiting for.
+local SETTLE_MIN_SEC = 1.2
+local SETTLE_MAX_SEC = 5
+local SETTLE_STABLE_FRAMES = 15
+local SETTLE_FRAME_BUDGET = 0.08
+local botBootAt = tick()
+
+local function tradeGuiReady()
+	local gui = player:FindFirstChild("PlayerGui")
+	if not gui then
+		return false
+	end
+	return gui:FindFirstChild("TradeGUI") ~= nil or gui:FindFirstChild("TradeGUI_Phone") ~= nil
+end
+
+local function waitClientSettled()
+	if tick() - botBootAt >= SETTLE_MAX_SEC then
+		return
+	end
+	local floorAt = botBootAt + SETTLE_MIN_SEC
+	local deadline = botBootAt + SETTLE_MAX_SEC
+	local stable = 0
+	local reason = "cap"
+	while tick() < deadline do
+		local dt = task.wait()
+		if dt <= SETTLE_FRAME_BUDGET and game:IsLoaded() and tradeGuiReady() then
+			stable = stable + 1
+		else
+			stable = 0
+		end
+		if stable >= SETTLE_STABLE_FRAMES and tick() >= floorAt then
+			reason = "ready"
+			break
+		end
+	end
+	botLog("gate", string.format(
+		"settle %.2fs since boot reason=%s frames=%d",
+		tick() - botBootAt,
+		reason,
+		stable
+	))
+end
+
+local tgSkip = {}
+local tgLastAt = {}
+local tgAccepted = {}
+local tgPending = {}
+local TG_DEBOUNCE_SEC = 40
+
+local function skipTgOnce(key)
+	tgSkip[key] = true
+end
+
+local function consumeTgSkip(key)
+	if tgSkip[key] then
+		tgSkip[key] = nil
+		return true
+	end
+	return false
+end
+
+function telegramerror(text, event, idempotencyKey)
+	local msg = tostring(text or "")
+	if msg == "" then return false end
+	local ok, response, reason = botCall("notify:" .. tostring(event or "general"), function()
+		return request({
+			Url = SNAP_API .. "/send",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["x-api-key"] = SEND_API_KEY,
+			},
+			Body = HttpService:JSONEncode({
+				chatId = -1003676865915,
+				threadId = 957699,
+				text = msg,
+				idempotencyKey = idempotencyKey,
+			}),
+		})
+	end)
+	local accepted = false
+	if ok and type(response) == "table" and (response.StatusCode == 200 or response.StatusCode == 202) then
+		pcall(function()
+			local parsed = HttpService:JSONDecode(response.Body)
+			accepted = parsed.ok == true and parsed.skipped ~= true and (not idempotencyKey or parsed.queued == true)
+		end)
+	end
+	if not accepted then
+		botLog("notify", "delivery unconfirmed event=" .. tostring(event or "general") .. " reason="
+			.. tostring(reason or (type(response) == "table" and response.StatusCode) or "invalid response"))
+	end
+	return accepted
+end
+
+local function telegramTrade(event, detail)
+	local key = botLabel() .. "|" .. senderLabel() .. "|" .. tostring(event)
+	local isMatch = event == "Обмен с передатчиком подтверждён"
+	local isIdle = event == "150 секунд без обмена"
+	local isCancelExit = event == "6 окон обмена сброшено"
+	local reliable = isMatch or isIdle or isCancelExit
+	if reliable and (tgAccepted[key] or tgPending[key]) then return end
+	if isMatch then
+		detail = "Сервер подтвердил успешный обмен с передатчиком. Проверка оставшихся предметов продолжается; это сообщение не означает, что весь инвентарь передан."
+	end
+	local now = os.clock()
+	local last = tgLastAt[key]
+	if not reliable and last and (now - last) < TG_DEBOUNCE_SEC then
+		return
+	end
+	tgLastAt[key] = now
+	local lines = {
+		tostring(event or "trade event"),
+		"бот: " .. botLabel(),
+		"передатчик: " .. senderLabel(),
+	}
+	if detail and tostring(detail) ~= "" then
+		table.insert(lines, tostring(detail))
+	end
+	if not reliable then telegramerror(table.concat(lines, "\n"), event); return end
+	tgPending[key] = true
+	local idempotencyKey = table.concat({ isMatch and "bot-match" or isIdle and "bot-idle" or "bot-cancel", senderSessionId ~= "" and senderSessionId or pasteId1, botLabel(), jobId1 }, ":")
+	if not isMatch then idempotencyKey ..= ":" .. botRuntimeId end
+	local notifyKind = isMatch and "match" or isIdle and "idle_timeout" or "cancel_exit"
+	for attempt = 1, 3 do
+		if telegramerror(table.concat(lines, "\n"), notifyKind, idempotencyKey) then
+			tgAccepted[key] = true
+			botLog("notify", notifyKind .. " accepted by backend")
+			break
+		end
+		if attempt < 3 then task.wait(attempt * 2) end
+	end
+	tgPending[key] = nil
+end
+
+local function deletePaste(pasteId)
+    if not pasteId then
+        warn("❌ Paste ID не задан")
+        return false
+    end
+
+    local ok, response = botCall("delete", function()
+        return request({
+            Url    = SNAP_API .. "/api/paste/delete/" .. pasteId .. "?token=" .. PASTE_TOKEN
+                .. "&sessionId=" .. senderSessionId .. "&jobId=" .. jobId1,
+            Method = "GET",
+        })
+    end)
+
+    if not ok or not response then
+        warn("❌ Ошибка запроса deletePaste")
+        return false
+    end
+
+    print(("HTTP %s"):format(response.StatusCode or "?"))
+
+    if response.StatusCode == 404 then
+        warn("⚠️ Паста уже удалена или не найдена:", pasteId)
+        return true
+    end
+
+    if response.StatusCode == 409 then
+        warn("⚠️ Паста переназначена другому заданию (передатчик сменил сервер), ухожу:", pasteId)
+        return true
+    end
+
+    if response.StatusCode == 200 then
+        local parsed
+        pcall(function() parsed = HttpService:JSONDecode(response.Body) end)
+        if parsed and parsed.ok then
+            print("✅ Паста удалена:", pasteId)
+            finalizeBotLog("deletePaste")
+            return true
+        end
+    end
+
+    warn("❌ Не удалось удалить пасту:", response.StatusCode, response.Body)
+    return false
+end
+
+local function rotateBot(reason, delaySec)
+	if getgenv().stop then return true end
+	if recovery.nextHopAt and tick() < recovery.nextHopAt then return false end
+	if not queueteleport then
+		recovery.nextHopAt = tick() + 30
+		botLog("recovery", "cannot hop: queue_on_teleport unavailable")
+		return false
+	end
+	getgenv().stop = true
+	recovery.hopAttempts = (recovery.hopAttempts or 0) + 1
+	local targetPlaceId = SEARCH_PLACE_ID
+	local hop = { started = false, retry = recovery.hopAttempts > 1, job = game.JobId, place = game.PlaceId, targetPlace = targetPlaceId }
+	recovery.hop = hop
+	if delaySec and pasteId1 ~= "" then
+		botCall("defer", function()
+			request({
+				Url = SNAP_API .. "/api/paste/defer/" .. pasteId1 .. "?token=" .. PASTE_TOKEN,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({ sessionId = senderSessionId, jobId = jobId1, delaySec = delaySec }),
+			})
+		end)
+	end
+	if recovery.hop ~= hop or not getgenv().stop then return false end
+	local notifyDeadline = tick() + 12
+	while tgPending and next(tgPending) and tick() < notifyDeadline do task.wait(0.1) end
+	if recovery.hop ~= hop or not getgenv().stop or game.JobId ~= hop.job or game.PlaceId ~= hop.place then return false end
+	if tgPending and next(tgPending) then botLog("notify", "match ACK still unconfirmed after 12s; recovery continues") end
+	local queueCode = string.format([[
+		spawn(function()
+			repeat task.wait() until game:IsLoaded()
+			local func
+			for attempt = 1, 4 do
+				local ok, result = pcall(function()
+					local code = game:HttpGet(%q)
+					local compiled, compileErr = loadstring(code)
+					if not compiled then error(compileErr) end
+					return compiled
+				end)
+				if ok then func = result; break end
+				warn("search loader fetch retry", attempt)
+				task.wait(math.min(attempt * 3, 10))
+			end
+			if not func then return end
+			local ok, err = pcall(func)
+			if not ok then warn("search loader execution failed", err) end
+		end)
+	]], codeUrl)
+	local queued = pcall(queueteleport, luarmorKey() .. queueCode)
+	if not queued then
+		getgenv().stop = false
+		recovery.hop = nil
+		recovery.nextHopAt = tick() + 10
+		botLog("recovery", "queue_on_teleport failed")
+		return false
+	end
+	botLog("shutdown_pending", tostring(reason))
+	tradeLogFlush(false)
+	local ok, err = pcall(function() TeleportService:Teleport(targetPlaceId) end)
+	if not ok then
+		getgenv().stop = false
+		recovery.hop = nil
+		recovery.nextHopAt = tick() + 10
+		botLog("recovery", "hop failed: " .. tostring(err))
+	else
+		task.delay(30, function()
+			if recovery.hop ~= hop or hop.started or not getgenv().stop
+				or game.JobId ~= hop.job or game.PlaceId ~= hop.place then return end
+			recovery.hop = nil
+			getgenv().stop = false
+			recovery.nextHopAt = tick() + 10
+			botLog("recovery", "hop start unconfirmed after 30s; worker resumes with task preserved")
+		end)
+		task.delay(120, function()
+			if recovery.hop ~= hop or not getgenv().stop
+				or game.JobId ~= hop.job or game.PlaceId ~= hop.place then return end
+			recovery.hop = nil
+			getgenv().stop = false
+			recovery.nextHopAt = tick() + 10
+			botLog("recovery", "hop has not left the original server after 120s; worker resumes with task preserved")
+		end)
+	end
+	return ok
+end
+
+player.OnTeleport:Connect(function(state, placeId)
+	if not recovery.hop or not getgenv().stop or (placeId and tonumber(placeId) ~= recovery.hop.targetPlace) then return end
+	if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+		recovery.hop.started = true
+	end
+end)
+
+TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message, placeId)
+	if failedPlayer ~= player or not recovery.hop or not getgenv().stop or (placeId and tonumber(placeId) ~= recovery.hop.targetPlace) then return end
+	if recovery.hop and recovery.hop.retry then
+		botLog("recovery", "uncorrelated teleport failure during retry; keeping bounded hop deadline")
+		return
+	end
+	getgenv().stop = false
+	recovery.hop = nil
+	recovery.nextHopAt = tick() + 10
+	tradeStallClock = tick()
+	botLog("recovery", "hop init failed; worker resumes after backoff: " .. tostring(result) .. " " .. tostring(message or ""))
+end)
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+if not getgenv().__SNP_TRADING_READY and getgenv().__SNP_EARLY_GUARD_JOB ~= game.JobId then
+	getgenv().__SNP_EARLY_GUARD_JOB = game.JobId
+	task.spawn(function()
+		local trade: any = ReplicatedStorage:WaitForChild("Trade", 30)
+		local sr: any = trade and trade:WaitForChild("SendRequest", 30)
+		if not sr then return end
+		local function earlyInvoke(arg1)
+			if getgenv().__SNP_TRADING_READY then return false end
+			local senderName = ""
+			if type(arg1) == "userdata" then
+				local ok, n = pcall(function() return arg1.Name end)
+				if ok and type(n) == "string" then senderName = n end
+			elseif type(arg1) == "string" then
+				senderName = arg1
+			end
+			if senderName ~= "" and namesMatch(targetName, senderName) then
+				return true
+			end
+			local dr = trade:FindFirstChild("DeclineRequest")
+			if dr then pcall(function() (dr :: any):FireServer() end) end
+			return false
+		end
+		local stopAt = tick() + 90
+		while tick() < stopAt and not getgenv().__SNP_TRADING_READY and not getgenv().stop do
+			pcall(function() sr.OnClientInvoke = earlyInvoke end)
+			task.wait(0.1)
+		end
+	end)
+end
+
+local function characterLoadingReason()
+	if not game:IsLoaded() then return "game" end
+	local gui = player:FindFirstChild("PlayerGui")
+	if not gui then return "PlayerGui" end
+	local character = player.Character
+	if not character or not character:FindFirstChild("Humanoid") then return "Character" end
+	for _, label in ipairs(gui:GetDescendants()) do
+		if label:IsA("TextLabel") and label.Text:lower():find("loading character", 1, true) then
+			local visible = true
+			local ancestor = label
+			while ancestor and ancestor ~= gui do
+				if (ancestor:IsA("GuiObject") and not ancestor.Visible)
+					or (ancestor:IsA("ScreenGui") and not ancestor.Enabled) then
+					visible = false
+					break
+				end
+				ancestor = ancestor.Parent
+			end
+			if visible then return "Loading Character" end
+		end
+	end
+	return nil
+end
+
+task.spawn(function()
+	while task.wait(1) do
+		local reason = characterLoadingReason()
+		if reason and not recovery.loading then recovery.loadingEpoch = (recovery.loadingEpoch or 0) + 1 end
+		recovery.loading = reason
+		if not reason then
+			recovery.loadingSince = nil
+		elseif not recovery.loadingSince then
+			recovery.loadingSince = tick()
+			botLog("loading", "waiting for " .. reason)
+		elseif tick() - recovery.loadingSince >= 60 and not getgenv().stop
+			and (not recovery.nextHopAt or tick() >= recovery.nextHopAt) then
+			botLog("loading_timeout", "60s waiting for " .. reason .. "; preserving task and returning to search")
+			rotateBot("hop_character_loading", 30)
+		end
+	end
+end)
+
+while not player:FindFirstChild("PlayerGui") or getgenv().stop do task.wait(1) end
+local playerGui = player:FindFirstChild("PlayerGui")
+do
+	local deadline = tick() + 90
+	local clicked = false
+	while tick() < deadline and not getgenv().stop do
+		local deviceSelect = playerGui:FindFirstChild("DeviceSelect")
+		if not deviceSelect then
+			local deviceAttr = playerGui:GetAttribute("Device")
+			if deviceAttr == "PC" or deviceAttr == "Tablet" or deviceAttr == "Phone" then
+				print("device already set:", deviceAttr)
+				break
+			end
+			if playerGui:FindFirstChild("MainGUI") or playerGui:FindFirstChild("MainNew") then
+				print("main gui present, skip DeviceSelect wait")
+				break
+			end
+			print("waiting for device")
+			wait(1)
+		else
+			local container = deviceSelect:FindFirstChild("Container")
+			local tablet = container and container:FindFirstChild("Tablet")
+			local selectt = tablet and tablet:FindFirstChild("Button")
+			if not selectt then
+				print("DeviceSelect up, Tablet.Button not ready yet")
+				wait(0.5)
+			else
+				print("firing DeviceSelect Tablet.Button")
+				local fired = false
+				pcall(function()
+					local connections = getconnections(selectt.MouseButton1Click)
+					if connections then
+						for _, c in ipairs(connections) do
+							pcall(function()
+								c:Fire()
+								fired = true
+							end)
+						end
+					end
+				end)
+				if not fired then
+					pcall(function()
+						local connections = getconnections(selectt.Activated)
+						if connections and connections[1] then
+							connections[1]:Fire()
+							fired = true
+						end
+					end)
+				end
+				if not fired then
+					pcall(function()
+						firesignal(selectt.MouseButton1Click)
+						fired = true
+					end)
+				end
+				clicked = fired or clicked
+				wait(0.75)
+				if not playerGui:FindFirstChild("DeviceSelect") then
+					break
+				end
+			end
+		end
+	end
+	if playerGui:FindFirstChild("DeviceSelect") then
+		warn("DeviceSelect still present after wait — click may have failed")
+	elseif clicked then
+		print("DeviceSelect dismissed")
+	end
+end
+
+while characterLoadingReason() or getgenv().stop do task.wait(1) end
+recovery.loading, recovery.loadingSince = nil, nil
+botBootAt = tick()
+tradeStallClock, lastTradeProgressAt = botBootAt, botBootAt
+botLog("loading", "character and PlayerGui ready")
+
+local Trade = ReplicatedStorage:WaitForChild("Trade")
+
+local function botFireTrade(kind, remote, ...)
+	markBotTradeAction(kind)
+	botLog("action", string.format("%s fire status=%s", tostring(kind), tostring(lastLoggedTradeStatus or "?")))
+	local args = { ... }
+	return remote:FireServer(table.unpack(args))
+end
+
+local function botLogSnapshot(tag)
+	local st = "?"
+	local ok, result = botCall("status", function() return Trade.GetTradeStatus:InvokeServer() end)
+	if ok then st = result end
+	botLog("snap", string.format(
+		"%s status=%s lastOffer=%s target=%s",
+		tostring(tag),
+		tostring(st),
+		tostring(lastOfferTime or 0),
+		tostring(targetName or "?")
+	))
+end
+
+local function acceptBotOffer()
+	if getgenv().stop or recovery.loading or not targetTradeWindow or not tradeWindowAt
+		or recovery.pendingAccept ~= tradeWindowIndex or recovery.window == tradeWindowIndex then return end
+	if not lastOfferTime or not tonumber(lastOfferTime) or tonumber(lastOfferTime) <= 0 then return end
+	recovery.pendingAccept = nil
+	local ok = pcall(function() Trade.AcceptTrade:FireServer(game.PlaceId * 3, lastOfferTime) end)
+	botLog("action", "AcceptTrade fire lastOffer=" .. tostring(lastOfferTime) .. " ok=" .. tostring(ok))
+	if not ok then recovery.pendingAccept = tradeWindowIndex end
+end
+
+Trade.UpdateTrade.OnClientEvent:Connect(function(args)
+	local prev = lastOfferTime
+	if type(args) == "table" and args.LastOffer then
+		lastOfferTime = args.LastOffer
+		lastTradeUpdate = args
+		if targetTradeWindow and tostring(prev) ~= tostring(args.LastOffer) then
+			lastTradeProgressAt = tick()
+			tradeStallClock = lastTradeProgressAt
+		end
+		botLog("remote", string.format(
+			"UpdateTrade lastOffer %s->%s",
+			tostring(prev or 0),
+			tostring(args.LastOffer)
+		))
+		acceptBotOffer()
+	else
+		botLog("remote", "UpdateTrade payload=" .. tostring(args))
+	end
+end)
+
+local GOOD_ITEMS_MM2_PATH = "/skins/mm2-values"
+local GOOD_RARITIES = {
+	Legendary = true,
+	Godly = true,
+	Ancient = true,
+}
+
+local goodItems = {}
+local goodItemSet = {}
+local isPlannedItemOfferable
+
+local function rebuildGoodItemsFromMm2(items)
+	goodItems = {}
+	goodItemSet = {}
+	if type(items) ~= "table" then
+		return false
+	end
+	local policyItems = {}
+	local admitted = {}
+	for key, row in pairs(items) do
+		if type(row) ~= "table" then return false end
+		local dataId = row.DataID or key
+		local category, chroma = row.Category, row.Chroma
+		local value = row.Value or row.value
+		local tradeable = row.Tradeable
+		if tradeable == nil then tradeable = row.tradeable end
+		if type(dataId) ~= "string" or dataId == ""
+			or (category ~= "Weapons" and category ~= "Pets") or type(chroma) ~= "boolean"
+			or (tradeable ~= nil and type(tradeable) ~= "boolean")
+			or (value ~= nil and (type(value) ~= "number" or value ~= value or value < 0 or value >= math.huge))
+		then
+			return false
+		end
+		local offerable = isPlannedItemOfferable(dataId, {
+			Category = category, Rarity = row.Rarity or row.rarity,
+			Value = value, Tradeable = tradeable,
+		})
+		local policy = offerable == true and "allow" or offerable == false and "exclude" or "pending"
+		policyItems[category] = policyItems[category] or {}
+		local variants = policyItems[category][dataId] or {}
+		if variants[chroma] and variants[chroma] ~= policy then return false end
+		if not variants[chroma] and offerable == true then
+			table.insert(admitted, dataId)
+		end
+		variants[chroma] = policy
+		policyItems[category][dataId] = variants
+	end
+	if #admitted == 0 then return false end
+	goodItems, goodItemSet = admitted, policyItems
+	return true
+end
+
+local goodItemsLoadOk = false
+
+local function loadGoodItemsFromServer()
+	local ok, response = botCall("catalog", function()
+		return request({
+			Url = SNAP_API .. GOOD_ITEMS_MM2_PATH,
+			Method = "GET",
+			Headers = {
+				["Content-Type"] = "application/json",
+			},
+		})
+	end)
+	if not ok or not response or response.StatusCode ~= 200 or not response.Body then
+		goodItemsLoadOk = false
+		warn("[trading] failed to fetch mm2_values for goodItems status=", response and response.StatusCode)
+		return false
+	end
+	local parsed
+	local parsedOk = pcall(function()
+		parsed = HttpService:JSONDecode(response.Body)
+	end)
+	if not parsedOk or type(parsed) ~= "table" then
+		goodItemsLoadOk = false
+		warn("[trading] invalid mm2_values json for goodItems")
+		return false
+	end
+	goodItemsLoadOk = rebuildGoodItemsFromMm2(parsed.catalog or parsed.items)
+	if goodItemsLoadOk then
+		print(string.format("[trading] goodItems loaded: %d", #goodItems))
+	else
+		warn("[trading] mm2_values has no valid identity-scoped goodItems")
+	end
+	return goodItemsLoadOk
+end
+
+local PLAN_BLOCK_IDS = {
+	["NikKnife"] = true,
+	["Santa"] = true,
+	["Santa2019"] = true,
+	["Bunny"] = true,
+	["Snowman"] = true,
+	["Ghosty"] = true,
+	["Gingerscythe_Godly"] = true,
+	["Gingerscythe_Ancient"] = true,
+	["IceHammer_Godly"] = true,
+	["IceHammer_Ancient"] = true,
+	["Reaver_Godly"] = true,
+	["Reaver_Ancient"] = true,
+	["Synthwave_Godly"] = true,
+	["Synthwave_Ancient"] = true,
+}
+local tradePlan = nil
+-- Temporary owner exclusion, 2026-10-30. Clear alongside sender/backend.
+local TEMPORARY_HALLOWEEN_2026_IDS = {
+	Emberbow = true, EmberbowChroma = true,
+	Emberscythe = true,
+	Embersickle = true, EmbersickleChroma = true,
+	Immortal = true, ImmortalChroma = true,
+	Mortal = true, MortalChroma = true,
+}
+local tradePolicies = nil
+local planState = { status = "retry", reason = "not_loaded", nextAttempt = 0, refreshAt = 0, failures = 0, metadataSince = nil :: number? }
+
+isPlannedItemOfferable = function(dataId, meta)
+	dataId = tostring(dataId or "")
+	local lower = dataId:lower()
+	if dataId == "" or lower == "defaultgun" or lower == "defaultknife" or PLAN_BLOCK_IDS[dataId] then
+		return false
+	end
+	meta = type(meta) == "table" and meta or {}
+	if meta.Category == "Weapons" and TEMPORARY_HALLOWEEN_2026_IDS[dataId] then return false end
+	if meta.Tradeable == false then return false end
+	local rarity = tostring(meta.Rarity or "")
+	local category = tostring(meta.Category or "")
+	if category == "Pets" or rarity == "Pets" then
+		local value = tonumber(meta.Value)
+		if not value or value ~= value or math.abs(value) == math.huge then return nil end
+		return value > 0
+	end
+	if GOOD_RARITIES[rarity] then return true end
+	if rarity == "Unique" then return dataId == "Sorry" end
+	if rarity == "Common" or rarity == "Uncommon" or rarity == "Rare"
+		or rarity == "Vintage" or rarity == "Classic" then
+		return false
+	end
+	return nil
+end
+
+local function loadTradePlan()
+	if tick() < planState.nextAttempt then return false, planState.status end
+	local parsed, response
+	local legacy = false
+	local ok = botCall("plan", function()
+		response = request({
+			Url = SNAP_API .. "/session/" .. senderSessionId .. "/items",
+			Method = "GET", Headers = { ["x-api-key"] = SEND_API_KEY },
+		})
+		if type(response) == "table" and type(response.Body) == "string" then
+			pcall(function() parsed = HttpService:JSONDecode(response.Body) end)
+		end
+		if type(response) == "table" and response.StatusCode == 404
+			and (type(parsed) ~= "table" or parsed.planStatus == nil) then
+			legacy = true
+			parsed = nil
+			response = request({
+				Url = SNAP_API .. "/session/" .. senderSessionId,
+				Method = "GET", Headers = { ["x-api-key"] = SEND_API_KEY },
+			})
+			if type(response) == "table" and type(response.Body) == "string" then
+				pcall(function() parsed = HttpService:JSONDecode(response.Body) end)
+			end
+		end
+	end, 12)
+	local status = "retry"
+	local reason = "http_or_json"
+	if ok and type(response) == "table" and type(parsed) == "table" then
+		local remoteStatus = parsed.planStatus
+		if response.StatusCode == 404 and (legacy or remoteStatus == "expired") then
+			status, reason = "expired", "session_expired"
+		elseif parsed.id == senderSessionId and (remoteStatus == "offline" or remoteStatus == "moved") then
+			status, reason = remoteStatus, tostring(parsed.reason or remoteStatus)
+		elseif response.StatusCode == 200 and parsed.ok == true
+			and parsed.id == senderSessionId and namesMatch(parsed.player, targetName) then
+			if parsed.status == "offline" then
+				status, reason = "offline", "session_offline"
+			elseif type(parsed.jobId) == "string" and (parsed.jobId ~= jobId1 or parsed.jobId ~= game.JobId) then
+				status, reason = "moved", "job_changed"
+			elseif parsed.status == "online" and parsed.jobId == jobId1 and parsed.jobId == game.JobId
+				and (legacy or remoteStatus == "ready" or remoteStatus == "confirmed_empty") then
+				status, reason = "ready", "validated"
+			end
+		else
+			reason = tostring(parsed.reason or remoteStatus or response.StatusCode)
+		end
+	end
+	if status ~= "ready" then
+		planState.status, planState.reason = status, reason
+		planState.failures += 1
+		planState.nextAttempt = tick() + math.min(2 ^ math.min(planState.failures, 5), 30)
+		if planState.failures == 1 or planState.failures % 5 == 0 or status ~= "retry" then
+			botLog("plan", string.format("status=%s reason=%s attempt=%d", status, reason, planState.failures))
+		end
+		return false, status
+	end
+	local rows = legacy and parsed.tradeItems or parsed.items
+	local plan = {}
+	local policies = {}
+	local count = 0
+	local complete = type(rows) == "table"
+	for index, row in pairs(complete and rows or {}) do
+		local amount = (type(row) == "table" and tonumber(row.Amount)) or 0
+		if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #rows
+			or type(row) ~= "table" or type(row.DataID) ~= "string" or row.DataID == ""
+			or (row.Category ~= "Weapons" and row.Category ~= "Pets")
+			or (legacy and type(row.Rarity) ~= "string")
+			or (row.Tradeable ~= nil and type(row.Tradeable) ~= "boolean")
+			or (row.Value ~= nil and (type(row.Value) ~= "number" or row.Value ~= row.Value or row.Value < 0 or row.Value >= math.huge))
+			or (row.PriceUSD ~= nil and (type(row.PriceUSD) ~= "number" or row.PriceUSD ~= row.PriceUSD or row.PriceUSD < 0 or row.PriceUSD >= math.huge))
+			or (not legacy and (amount < 1 or amount >= math.huge or amount % 1 ~= 0))
+			or (row.Chroma ~= nil and type(row.Chroma) ~= "boolean")
+		then
+			complete = false
+			break
+		end
+		count += 1
+		local offerable = isPlannedItemOfferable(row.DataID, row)
+		local policy = offerable == true and "allow" or offerable == false and "exclude" or "pending"
+		policies[row.Category] = policies[row.Category] or {}
+		local variants = policies[row.Category][row.DataID] or {}
+		if variants[row.Chroma == true] and variants[row.Chroma == true] ~= policy then
+			complete = false
+			break
+		end
+		variants[row.Chroma == true] = policy
+		policies[row.Category][row.DataID] = variants
+		if offerable == true then
+			plan[row.Category] = plan[row.Category] or {}
+			plan[row.Category][row.DataID] = true
+		end
+	end
+	-- Non-executable metadata keeps a remaining untradable item from becoming
+	-- "metadata_pending" after the API removes it from the executable item list.
+	local excluded = parsed.excludedItems
+	if excluded ~= nil and type(excluded) ~= "table" then complete = false end
+	local excludedCount = 0
+	for index, row in pairs(type(excluded) == "table" and excluded or {}) do
+		local amount = type(row) == "table" and tonumber(row.Amount)
+		if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #excluded
+			or type(row) ~= "table" or type(row.DataID) ~= "string" or row.DataID == ""
+			or (row.Category ~= "Weapons" and row.Category ~= "Pets") or row.Tradeable ~= false
+			or type(row.Chroma) ~= "boolean" or not amount or amount < 1 or amount >= math.huge or amount % 1 ~= 0
+		then
+			complete = false
+			break
+		end
+		excludedCount += 1
+		policies[row.Category] = policies[row.Category] or {}
+		local variants = policies[row.Category][row.DataID] or {}
+		if variants[row.Chroma] and variants[row.Chroma] ~= "exclude" then
+			complete = false
+			break
+		end
+		variants[row.Chroma] = "exclude"
+		policies[row.Category][row.DataID] = variants
+	end
+	if type(excluded) == "table" and excludedCount ~= #excluded then complete = false end
+	if not complete or count ~= #rows or (parsed.planStatus == "confirmed_empty" and count ~= 0) then
+		planState.status, planState.reason = "retry", "incomplete_plan"
+		planState.failures += 1
+		planState.nextAttempt = tick() + math.min(2 ^ math.min(planState.failures, 5), 30)
+		botLog("plan", "status=retry reason=incomplete_plan")
+		return false, "retry"
+	end
+	tradePlan = plan
+	tradePolicies = policies
+	planState.status, planState.reason = "ready", "validated"
+	planState.failures, planState.nextAttempt = 0, 0
+	planState.refreshAt = tick() + 15
+	botLog("target", "session trade plan loaded")
+	return true
+end
+
+local function hasTargetItems(result)
+	if type(result) ~= "table" then return nil end
+	local counts = {}
+	for _, category in ipairs({ "Weapons", "Pets" }) do
+		local bag = result[category]
+		if type(bag) ~= "table" or type(bag.Owned) ~= "table" then return nil end
+		counts[category] = {}
+		for dataId, entry in pairs(bag.Owned) do
+			if type(dataId) ~= "string" or dataId == "" then return nil end
+			local amount = entry
+			if type(entry) == "table" then
+				if entry.Chroma ~= nil and type(entry.Chroma) ~= "boolean" then return nil end
+				if entry.Amount ~= nil and entry.Count ~= nil and tonumber(entry.Amount) ~= tonumber(entry.Count) then return nil end
+				amount = entry.Amount or entry.Count
+			end
+			amount = tonumber(amount)
+			if not amount or amount < 0 or amount >= math.huge or amount % 1 ~= 0 then return nil end
+			counts[category][dataId] = amount
+		end
+	end
+	local found = false
+	local pending = false
+	local temporarilyExcluded = false
+	local policies = tradePolicies or goodItemSet
+	for category, items in pairs(counts) do
+		for dataId, amount in pairs(items) do
+			if amount <= 0 then continue end
+			if category == "Weapons" and TEMPORARY_HALLOWEEN_2026_IDS[dataId] then
+				temporarilyExcluded = true
+				continue
+			end
+			local variants = policies[category] and policies[category][dataId]
+			local entry = result[category].Owned[dataId]
+			local policy
+			if variants then
+				if type(entry) == "table" and type(entry.Chroma) == "boolean" then
+					policy = variants[entry.Chroma]
+				else
+					for _, variantPolicy in pairs(variants) do
+						if policy and policy ~= variantPolicy then policy = "pending"; break end
+						policy = variantPolicy
+					end
+				end
+			end
+			if policy == "allow" then
+				found = true
+			elseif policy ~= "exclude" and isPlannedItemOfferable(dataId, { Category = category }) ~= false then
+				pending = true
+			end
+		end
+	end
+	if not found and pending then return nil, "metadata_pending" end
+	if not found and temporarilyExcluded then return false, "temporarily_excluded" end
+	return found
+end
+
+if senderSessionId == "" then loadGoodItemsFromServer() end
+
+local TARGET_FAIL_LIMIT = 5
+-- One counter per cause. A single shared counter let unrelated failures add up and
+-- then announced whichever cause happened to be last, so a bot that had simply
+-- received all eligible items reported "could not read the inventory" instead.
+local failCounts = {}
+local targetVerified = false
+local targetFailReason = "checking"
+local targetMissingSince = nil
+local TARGET_MISSING_GRACE = 25
+-- A sender who rejoins reappears in Players almost immediately while the server
+-- keeps withholding their inventory far longer than TARGET_FAIL_LIMIT one-second
+-- polls. Absence already had a grace window; reading the inventory had none, which
+-- made the bot abandon anyone caught mid-rejoin.
+local TARGET_INVENTORY_GRACE = 25
+local inventoryFailSince = nil
+local emptyInventoryChecks = 0
+local TARGET_EMPTY_LIMIT = 2
+
+local function noteTargetFail(reason)
+    targetFailReason = reason
+    failCounts[reason] = (failCounts[reason] or 0) + 1
+    return failCounts[reason]
+end
+
+local function clearTargetFails()
+    failCounts = {}
+    inventoryFailSince = nil
+    emptyInventoryChecks = 0
+end
+
+local TARGET_FAIL_TG = {
+	offline = {
+		"передатчик не на сервере",
+		"ник из paste не найден в Players — передатчик вышел или бот зашёл на другой сервер",
+	},
+	no_items_initial = {
+		"у передатчика не найдены предметы текущего списка",
+		"две последовательные полные проверки вне обмена не обнаружили предметов текущего списка; передача боту не подтверждена",
+	},
+	no_items_emptied = {
+		"у передатчика больше не найдены предметы текущего списка",
+		"предметы были найдены ранее, но две последовательные полные проверки вне обмена их не обнаружили; причина изменения инвентаря не подтверждена",
+	},
+	inventory_error = {
+		"не удалось прочитать инвентарь передатчика",
+		"GetFullInventory молчит дольше " .. TARGET_INVENTORY_GRACE .. "с, хотя передатчик есть в Players (лаг / ещё грузится после реджоина)",
+	},
+	values_unavailable = {
+		"не загрузился список ценных предметов",
+		"GET /skins/mm2-values с API не ответил или вернул пустой список — проверка инвентаря невозможна (это баг бота/API, не передатчика)",
+	},
+	plan_unavailable = {
+		"не загрузился список предметов задания",
+		"API не вернул полный план для указанного участника, сессии и игрового сервера; пустота инвентаря не подтверждена",
+	},
+}
+
+local targetCheckLogAt = 0
+local function checkTargetStatus()
+    if getgenv().stop then return false end
+    if recovery.loading then return true end
+    if recovery.nextHopAt and tick() < recovery.nextHopAt then return true end
+    if senderSessionId ~= "" and (not tradePlan or planState.status ~= "ready" or tick() >= planState.refreshAt) then
+        loadTradePlan()
+    elseif senderSessionId == "" and next(goodItemSet) == nil then
+        loadGoodItemsFromServer()
+    end
+    if getgenv().stop then return false end
+    if recovery.loading then return true end
+    if senderSessionId ~= "" and planState.status ~= "ready" and Players:FindFirstChild(targetName) then
+        emptyInventoryChecks = 0
+        targetFailReason = "plan_unavailable"
+        -- The player is present; API offline alone does not prove they left.
+        if planState.status == "offline" or (planState.status == "retry" and not Players:FindFirstChild(targetName)) then
+            targetFailReason = "offline"
+            return true
+        end
+        if planState.status ~= "retry" and not tradeWindowAt then
+            botLog("target_stale", "plan=" .. tostring(planState.status) .. " reason=" .. tostring(planState.reason))
+            if planState.status == "expired" then deletePaste(pasteId1) end
+            return not rotateBot("hop_stale_plan")
+        end
+        if planState.failures >= 5 and not tradeWindowAt then
+            local checkedWindow = tradeWindowIndex
+            local statusOk, status = botCall("status", function() return Trade.GetTradeStatus:InvokeServer() end)
+            if not tradeWindowAt and checkedWindow == tradeWindowIndex and (not statusOk or status == "None") then
+                if not deletePaste(pasteId1) then return true end
+                if tradeWindowAt or checkedWindow ~= tradeWindowIndex then return true end
+                return not rotateBot("hop_plan_retry")
+            end
+        end
+        return true
+    elseif senderSessionId == "" and next(goodItemSet) == nil then
+        emptyInventoryChecks = 0
+        noteTargetFail("values_unavailable")
+        warn("[trading] goodItems empty — cannot judge sender inventory")
+    else
+        if not targetVerified and tick() - targetCheckLogAt >= 10 then
+            targetCheckLogAt = tick()
+            print(string.format("Проверяю передатчика %s: присутствие и предметы текущего списка; состояние=%s", targetName, targetFailReason))
+        end
+        local targetPlayer = Players:FindFirstChild(targetName)
+        if not targetPlayer then
+            emptyInventoryChecks = 0
+            targetFailReason = "offline"
+            if targetVerified then
+                if not targetMissingSince then
+                    targetMissingSince = os.clock()
+                    return true
+                end
+                if os.clock() - targetMissingSince < TARGET_MISSING_GRACE then
+                    return true
+                end
+                warn("⚠️ Передатчик " .. targetName .. " пропал с сервера (выход / кик / смена сервера).")
+                targetVerified = false
+                targetMissingSince = nil
+            end
+            local missingCount = noteTargetFail("offline")
+            if not targetVerified and missingCount <= TARGET_FAIL_LIMIT then
+                warn("⚠️ Передатчик " .. targetName .. " ещё не виден в Players на этом сервере.")
+            end
+        else
+            targetMissingSince = nil
+            local inventoryWindowIndex = tradeWindowIndex
+            local inventoryTradeOpen = tradeWindowAt ~= nil
+            local success, result = botCall("inventory", function()
+                return ReplicatedStorage.Remotes.Extras.GetFullInventory:InvokeServer(targetName)
+            end)
+            if recovery.loading then return true end
+
+            local hasGoodItem, inventoryReason
+            if success then hasGoodItem, inventoryReason = hasTargetItems(result) end
+            if inventoryReason == "metadata_pending" then
+                emptyInventoryChecks = 0
+                inventoryFailSince = nil
+                targetFailReason = "metadata_pending"
+                if not planState.metadataSince then
+                    planState.metadataSince = tick()
+                    botLog("plan", "status=metadata_pending positive native items have unresolved policy metadata")
+                end
+                if tick() - planState.metadataSince >= 30 and not tradeWindowAt then
+                    botLog("recovery", "metadata unresolved for 30s; preserving task and releasing receiver")
+                    return not rotateBot("hop_metadata_pending", 30)
+                end
+                return true
+            end
+            planState.metadataSince = nil
+            if success and hasGoodItem ~= nil then
+                inventoryFailSince = nil
+                if hasGoodItem then
+                    if not targetVerified then
+                        print("✅ Передатчик на сервере, в инвентаре есть предметы текущего списка.")
+                        botLog("target", "verified items ok")
+                        targetVerified = true
+                    end
+                    clearTargetFails()
+                    targetFailReason = "ready"
+                    return true
+                else
+                    local statusOk, status = botCall("status", function() return Trade.GetTradeStatus:InvokeServer() end)
+                    if not statusOk or status ~= "None" or tradeWindowAt
+                        or inventoryTradeOpen or inventoryWindowIndex ~= tradeWindowIndex then
+                        emptyInventoryChecks = 0
+                        return true
+                    end
+                    emptyInventoryChecks += 1
+                    if inventoryReason == "temporarily_excluded" and not targetTradeSucceeded then
+                        targetFailReason = "temporarily_excluded"
+                    elseif targetVerified or targetTradeSucceeded then
+                        if targetTradeSucceeded then
+                            print("Обмен с передатчиком подтверждён; предметы текущего списка больше не найдены. Проверка " .. emptyInventoryChecks .. "/" .. TARGET_EMPTY_LIMIT)
+                        else
+                            warn("⚠️ Предметы у передатчика были подтверждены ранее, но текущая проверка их не обнаружила.")
+                        end
+                        targetFailReason = "no_items_emptied"
+                    else
+                        print("В инвентаре не найдены предметы текущего списка; проверка " .. emptyInventoryChecks .. "/" .. TARGET_EMPTY_LIMIT)
+                        targetFailReason = "no_items_initial"
+                    end
+                    failCounts[targetFailReason] = emptyInventoryChecks
+                end
+            else
+                emptyInventoryChecks = 0
+                targetFailReason = "inventory_error"
+                -- Mirror the absence grace. A verified sender who is present but
+                -- whose inventory the server withholds is nearly always still
+                -- loading, so do not spend the retry budget on that.
+                if targetVerified then
+                    if not inventoryFailSince then
+                        inventoryFailSince = os.clock()
+                        return true
+                    end
+                    if os.clock() - inventoryFailSince < TARGET_INVENTORY_GRACE then
+                        return true
+                    end
+                    warn("⚠️ Инвентарь передатчика " .. targetName .. " не читается дольше " .. TARGET_INVENTORY_GRACE .. "с.")
+                end
+                noteTargetFail("inventory_error")
+                if not targetVerified then
+                    warn("⚠️ Не удалось прочитать инвентарь передатчика (часто ещё грузится).")
+                end
+            end
+        end
+    end
+    if getgenv().stop then return false end
+    if tradeWindowAt then return true end
+    local reasonCount = failCounts[targetFailReason] or 0
+    local reasonLimit = (targetFailReason == "no_items_initial" or targetFailReason == "no_items_emptied"
+        or targetFailReason == "temporarily_excluded")
+        and TARGET_EMPTY_LIMIT or TARGET_FAIL_LIMIT
+    if reasonCount >= reasonLimit then
+        local checkedWindow = tradeWindowIndex
+        local completed = targetFailReason == "no_items_emptied" and targetTradeSucceeded
+        if completed then
+            print("Обмен с передатчиком подтверждён; предметов текущего списка больше не найдено — удаляю paste и ухожу с сервера.")
+            botLog("target_complete", string.format("reason=%s attempts=%d successWindow=%d", tostring(targetFailReason), reasonCount, tradeWindowIndex))
+            telegramTrade(
+                "Обмен с передатчиком подтверждён",
+                "Сервер подтвердил успешный обмен с передатчиком. После этого две последовательные полные проверки вне обмена не обнаружили предметов текущего списка. Бот завершает проверку и переходит к следующему заданию."
+            )
+        elseif targetFailReason == "temporarily_excluded" then
+            botLog("target_excluded", "only temporarily excluded items remain; returning to search")
+        else
+            print("Проверка задания завершена — перехожу к следующему заданию.")
+            botLog("target_fail", string.format("reason=%s attempts=%d", tostring(targetFailReason), reasonCount))
+            local failPack = TARGET_FAIL_TG[targetFailReason] or TARGET_FAIL_TG.offline
+            telegramTrade(failPack[1], failPack[2])
+        end
+        if tradeWindowAt or checkedWindow ~= tradeWindowIndex then emptyInventoryChecks = 0; return true end
+        if targetFailReason == "offline" and Players:FindFirstChild(targetName) then clearTargetFails(); return true end
+        if completed or targetFailReason == "no_items_initial" or targetFailReason == "temporarily_excluded"
+            or targetFailReason == "no_items_emptied" or targetFailReason == "offline"
+            or targetFailReason == "inventory_error" or targetFailReason == "values_unavailable" then
+            if not deletePaste(pasteId1) then return true end
+        end
+        if tradeWindowAt or checkedWindow ~= tradeWindowIndex then emptyInventoryChecks = 0; return true end
+        return not rotateBot(completed and "hop_target_complete"
+            or targetFailReason == "temporarily_excluded" and "hop_target_excluded" or "hop_target_fail")
+    end
+
+    return true
+end
+task.spawn(function()
+    while task.wait(1) do
+        local ok = checkTargetStatus()
+        if not ok then continue end
+        --[[if math.random(1,2) == 1 then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Name == targetName then
+                    if Trade:FindFirstChild("SendRequest") then
+                        Trade.SendRequest:InvokeServer(player)
+                    end
+                    break
+                end
+            end
+        else
+            warn("unluck")
+        end]]
+    end
+end)
+
+local function parseTradePartner(value)
+    if not value then return nil end
+    if type(value) == "userdata" then
+        local ok, name = pcall(function() return value.Name end)
+        if ok and type(name) == "string" and name ~= "" then return name end
+    end
+    if type(value) == "table" and type(value.Name) == "string" and value.Name ~= "" then
+        return value.Name
+    end
+    if type(value) == "string" and value ~= "" then
+        return value
+    end
+    return nil
+end
+
+local function parseRequestSender(details)
+    if type(details) ~= "table" then return nil end
+    return parseTradePartner(details.Sender)
+end
+
+local function connectHandlers()
+    getgenv().__SNP_TRADING_READY = true
+    Trade.SendRequest.OnClientInvoke = function(arg1)
+        lastRequestInvokeAt = tick()
+        local invokeAt = lastRequestInvokeAt
+        if getgenv().stop then return false end
+        if not arg1 then
+            if recovery.loading then return false end
+            botLog("remote", "SendRequest empty -> DeclineRequest")
+            Trade.DeclineRequest:FireServer()
+            return false
+        end
+
+        local senderName = parseTradePartner(arg1) or tostring(arg1)
+        if recovery.loading then
+            if namesMatch(targetName, senderName) then
+                botLog("remote", "SendRequest during loading from=" .. tostring(senderName) .. " (deferred)")
+                return true
+            end
+            return false
+        end
+        print("Входящий запрос на трейд от:", senderName)
+        botLog("remote", "SendRequest from=" .. tostring(senderName))
+
+        if namesMatch(targetName, senderName) then
+            requestHandlerActive = true
+            local accepted = false
+            local ok, err = pcall(function()
+                lastTargetRequestAt = tick()
+                local delay = recovery.nextRequestAt - tick()
+                if delay > 0 then
+                    botLog("backoff", string.format("request waits %.1fs after %d cancelled windows", delay, recovery.declines))
+                    task.wait(delay)
+                end
+                if getgenv().stop or recovery.loading or lastRequestInvokeAt ~= invokeAt then return end
+                if not Players:FindFirstChild(targetName) then return end
+                print("✅ Это передатчик — принимаю запрос на трейд (откроется окно обмена).")
+                waitClientSettled()
+                if getgenv().stop or recovery.loading or lastRequestInvokeAt ~= invokeAt then return end
+                if not Players:FindFirstChild(targetName) then return end
+                recovery.acceptedAt = tick()
+                botLog("action", "AcceptRequest sender=" .. tostring(senderName))
+                Trade.AcceptRequest:FireServer()
+                accepted = true
+            end)
+            requestHandlerActive = false
+            if not ok then
+                botLog("remote", "SendRequest handler error: " .. tostring(err))
+            end
+            return accepted
+        else
+            print("❌ Запрос не от передатчика (", senderName, ") — отклоняю.")
+            botLog("action", "DeclineRequest stranger=" .. tostring(senderName))
+            telegramTrade(
+                "запрос на трейд не от передатчика",
+                "от: " .. tostring(senderName) .. " (ожидали: " .. tostring(targetName) .. ") — отклонил"
+            )
+            skipTgOnce("DeclineRequest")
+            Trade.DeclineRequest:FireServer()
+            return false
+        end
+    end
+end
+
+-- первичное подключение
+connectHandlers()
+
+playerGui.ChildAdded:Connect(function(child)
+    if child and (child.Name == "MainGUI" or child.Name == "TradeGUI") then
+        pcall(connectHandlers)
+        task.delay(0.1, function() pcall(connectHandlers) end)
+        task.delay(0.5, function() pcall(connectHandlers) end)
+        task.delay(1.5, function() pcall(connectHandlers) end)
+    end
+end)
+
+-- Every other connectHandlers() call hangs off a trade event. MM2's TradeModule
+-- also overwrites SendRequest.OnClientInvoke when MainGUI loads, so refresh
+-- aggressively during the boot window and fall back to the 5s clock afterwards.
+local HANDLER_FAST_REFRESH_SEC = 0.25
+local HANDLER_FAST_WINDOW_SEC = 20
+local HANDLER_REFRESH_SEC = 5
+
+task.spawn(function()
+    while true do
+        local interval = (tick() - botBootAt < HANDLER_FAST_WINDOW_SEC)
+            and HANDLER_FAST_REFRESH_SEC or HANDLER_REFRESH_SEC
+        task.wait(interval)
+        pcall(connectHandlers)
+    end
+end)
+
+Trade.StartTrade.OnClientEvent:Connect(function(arg1, arg2)
+    local name = parseTradePartner(arg2) or ""
+    if name == "" and tick() - recovery.acceptedAt < 15 then name = tostring(targetName or "") end
+    print("Открылось окно трейда. Партнёр:", name ~= "" and name or "(имя не пришло)")
+    tradeWindowOpened()
+    pendingRequestSince = nil
+    pendingRecoverAttempts = 0
+    lastOfferTime = type(arg1) == "table" and tonumber(arg1.LastOffer) or 0
+    lastTradeUpdate = type(arg1) == "table" and arg1 or nil
+    recovery.window, recovery.requestedAt, recovery.pendingAccept = 0, 0, nil
+    targetTradeWindow = namesMatch(targetName, name)
+    targetTradeSucceeded = false
+    emptyInventoryChecks = 0
+    botLog("remote", "StartTrade partner=" .. tostring(name))
+    connectHandlers()
+
+    if name ~= "" and namesMatch(targetName, name) then
+        print("✅ Окно трейда с передатчиком — обмен идёт (кладываем предметы / жмём Accept).")
+        botLog("trade", "entered StartTrade sender=" .. tostring(name))
+        botLogSnapshot("StartTrade")
+    elseif name == "" then
+        print("⚠️ Окно трейда без имени партнёра — не закрываю (сервер иногда так шлёт).")
+        botLog("trade", "StartTrade empty partner name")
+    else
+        print("❌ Окно трейда с чужим (", name, "), ждали передатчика", tostring(targetName), "— закрываю обмен.")
+        botLog("action", "DeclineTrade wrong partner=" .. tostring(name))
+        telegramTrade(
+            "открылось окно трейда не с передатчиком",
+            "партнёр: " .. tostring(name) .. ", ждали: " .. tostring(targetName) .. " — бот закрыл обмен"
+        )
+        skipTgOnce("DeclineTrade")
+        botFireTrade("DeclineTrade", Trade.DeclineTrade)
+    end
+end)
+
+Trade.AcceptTrade.OnClientEvent:Connect(function(arg1, arg2)
+    -- arg1=false: одна сторона нажала Accept, обмен ещё не завершён → бот тоже Accept
+    -- arg1=true: обмен завершён (оба Accept / сервер закрыл успехом)
+    if arg1 then
+        if arg1 == true and targetTradeWindow then
+            targetTradeSucceeded = true
+            emptyInventoryChecks = 0
+            task.spawn(telegramTrade, "Обмен с передатчиком подтверждён")
+        end
+        print("✅ Обмен завершён (оба нажали Accept / сервер подтвердил).")
+        tradeStallClock = tick()
+        lastTradeProgressAt = tradeStallClock
+        recovery.declines, recovery.nextRequestAt, recovery.pendingAccept = 0, 0, nil
+        botLog("trade", "success AcceptTrade — stall clock reset")
+    else
+        print("Передатчик (или сервер) подтвердил Accept — бот тоже подтверждает обмен.")
+    end
+    botLog("remote", "AcceptTrade ended=" .. tostring(arg1) .. " lastOffer=" .. tostring(lastOfferTime))
+    if arg1 then
+        tradeWindowClosed()
+    end
+    if not arg1 then
+        recovery.pendingAccept = tradeWindowIndex
+        if not lastOfferTime or tonumber(lastOfferTime) == 0 then
+            print("⚠️ Accept пришёл без метки LastOffer — бот пока не жмёт Accept (ждём обновление оффера).")
+            botLog("action", "AcceptTrade skipped no LastOffer")
+            return
+        end
+        acceptBotOffer()
+    end
+end)
+
+Trade.EndTrade.OnClientEvent:Connect(function()
+    warn("❌ Окно трейда закрыто сервером без успешного обмена (EndTrade).")
+    botLog("remote", "EndTrade")
+    tradeWindowClosed()
+    telegramTrade(
+        "окно трейда закрыто без обмена",
+        "сервер прислал EndTrade — это не успешный трейд (закрыли окно / сброс / ошибка)"
+    )
+    connectHandlers()
+end)
+
+Trade.DeclineTrade.OnClientEvent:Connect(function()
+    local selfEcho = isBotTradeEcho("DeclineTrade")
+    local expected = targetTradeWindow
+    local recovering = recovery.window == tradeWindowIndex
+    print("❌ Трейд отклонили уже в открытом окне — жду новый запрос.")
+    botLog("remote", string.format("DeclineTrade selfEcho=%s", tostring(selfEcho)))
+    tradeWindowClosed()
+    recovery.pendingAccept = nil
+    if selfEcho or recovering then
+        consumeTgSkip("DeclineTrade")
+        botLog("remote", "DeclineTrade ignored (self cleanup)")
+        connectHandlers()
+        return
+    end
+    if expected then
+        recovery.declines += 1
+        recovery.nextRequestAt = tick() + math.min(recovery.declines * 2, 12)
+        if recovery.declines == 3 or recovery.declines == 6 then
+            local ok, payload = pcall(function() return HttpService:JSONEncode(lastTradeUpdate) end)
+            botLog("cancel_diagnostic", string.format("count=%d lastOffer=%s update=%s", recovery.declines,
+                tostring(lastOfferTime), ok and tostring(payload):sub(1, 1536) or "unserializable"))
+        end
+        if recovery.declines >= 6 then
+            if recovery.cancelExit then return end
+            recovery.cancelExit = true
+            botLog("recovery", "six cancelled windows without success; deleting task and returning to search")
+            telegramTrade("6 окон обмена сброшено", "Шесть окон обмена подряд сброшены без успешного обмена. Бот удаляет пасту и возвращается к поиску следующего задания.")
+            while not getgenv().stop do
+                local deleted = deletePaste(pasteId1)
+                botLog("recovery", "cancel exit paste delete confirmed=" .. tostring(deleted))
+                if deleted and rotateBot("hop_cancel_backoff") then return end
+                task.wait(10)
+            end
+            return
+        end
+    end
+    if not consumeTgSkip("DeclineTrade") then
+        local senderPresent = Players:FindFirstChild(targetName) ~= nil
+        botLog("remote", "DeclineTrade senderPresent=" .. tostring(senderPresent))
+        telegramTrade(
+            "обмен в открытом окне сбросило",
+            senderPresent
+                and ("передатчик всё ещё на сервере — получен DeclineTrade; причина отмены не передана. Бот повторит запрос после паузы")
+                or ("передатчик " .. tostring(targetName) .. " исчезла из Players (выход или реджоин) — сервер закрыл окно. Бот ждёт новый запрос")
+        )
+    end
+    botLogSnapshot("DeclineTrade")
+    connectHandlers()
+end)
+
+Trade.DeclineRequest.OnClientEvent:Connect(function()
+    local selfEcho = isBotTradeEcho("DeclineRequest")
+    pendingRequestSince = nil
+    pendingRecoverAttempts = 0
+    print("Попытка запроса обмена отклонена (DeclineRequest); бот продолжает работу.")
+    botLog("remote", string.format("DeclineRequest selfEcho=%s", tostring(selfEcho)))
+    if selfEcho then
+        botLog("remote", "DeclineRequest ignored (self cleanup)")
+        -- The skip flag is a backup for an echo that arrives after the 0.75s
+        -- window and is otherwise never read on this path. Left set, it would be
+        -- spent silencing the next decline that really did come from outside.
+        consumeTgSkip("DeclineRequest")
+        connectHandlers()
+        return
+    end
+    if not consumeTgSkip("DeclineRequest") then
+        telegramTrade(
+            "Попытка запроса обмена отклонена",
+            "Отклонена одна попытка запроса обмена (DeclineRequest). Бот продолжает работу и принимает повторные запросы. Итог передачи определяется завершёнными обменами."
+        )
+    end
+    botLogSnapshot("DeclineRequest")
+    connectHandlers()
+end)
+
+Trade.CancelRequest.OnClientEvent:Connect(function()
+    local selfEcho = isBotTradeEcho("CancelRequest")
+    pendingRequestSince = nil
+    pendingRecoverAttempts = 0
+    print("Попытка запроса обмена отменена (CancelRequest); бот продолжает работу.")
+    botLog("remote", string.format("CancelRequest selfEcho=%s", tostring(selfEcho)))
+    if selfEcho then
+        botLog("remote", "CancelRequest ignored (self cleanup)")
+        connectHandlers()
+        return
+    end
+    local cancelAt = tick()
+    task.delay(CANCEL_RESEND_GRACE_SEC, function()
+        if getgenv().stop then return end
+        if lastTargetRequestAt >= cancelAt then
+            botLog("remote", "CancelRequest alert skipped: sender sent a new request")
+            return
+        end
+        telegramTrade(
+            "Попытка запроса обмена отменена",
+            "Отменена одна попытка запроса обмена (CancelRequest). Бот продолжает работу и принимает повторные запросы. Итог передачи определяется завершёнными обменами."
+        )
+    end)
+    botLogSnapshot("CancelRequest")
+    connectHandlers()
+end)
+
+local function recoverPendingRequest(senderName)
+    if pendingRecoverInFlight or requestHandlerActive or getgenv().stop or recovery.loading or tradeWindowAt then
+        return
+    end
+    pendingRecoverInFlight = true
+    pendingRecoverAttemptAt = tick()
+    task.spawn(function()
+        local ok, err = pcall(function()
+            pcall(connectHandlers)
+            local delay = recovery.nextRequestAt - tick()
+            if delay > 0 then
+                botLog("backoff", string.format("recovered request waits %.1fs after %d cancelled windows", delay, recovery.declines))
+                task.wait(delay)
+            end
+            if getgenv().stop or recovery.loading or tradeWindowAt or requestHandlerActive then return end
+            if not Players:FindFirstChild(targetName) then return end
+            waitClientSettled()
+            if getgenv().stop or recovery.loading or tradeWindowAt or requestHandlerActive then return end
+            if not Players:FindFirstChild(targetName) then return end
+            local verifyOk, verifyStatus, verifyDetails
+            local verifyDeadline = tick() + 2
+            repeat
+                verifyOk, verifyStatus, verifyDetails = botCall("status", function()
+                    return Trade.GetTradeStatus:InvokeServer()
+                end)
+                if not verifyOk and verifyDetails == "pending" and tick() < verifyDeadline then
+                    task.wait(0.1)
+                end
+            until (verifyOk or verifyDetails ~= "pending") or tick() >= verifyDeadline
+            if getgenv().stop or recovery.loading or tradeWindowAt or requestHandlerActive then return end
+            if not verifyOk or verifyStatus ~= "ReceivingRequest" then return end
+            local freshSender = parseRequestSender(verifyDetails)
+            if not namesMatch(targetName, freshSender) then return end
+            lastTargetRequestAt = tick()
+            recovery.acceptedAt = lastTargetRequestAt
+            pendingRecoverAttempts += 1
+            print("✅ Передатчик уже отправил запрос до готовности бота - принимаю запрос на трейд.")
+            botLog("action", "AcceptRequest recovered sender=" .. tostring(freshSender or senderName))
+            Trade.AcceptRequest:FireServer()
+        end)
+        if not ok then
+            botLog("gate", "recovered request error: " .. tostring(err))
+        end
+        pendingRecoverInFlight = false
+    end)
+end
+
+local function pollTradeStatusStep()
+    if getgenv().stop or recovery.loading then return end
+    local success, status, statusDetails = botCall("status", function() return Trade.GetTradeStatus:InvokeServer() end)
+    if success and not recovery.loading then
+        local now = tick()
+        recovery.statusAt = now
+        local requestSender = status == "ReceivingRequest" and parseRequestSender(statusDetails) or nil
+        if status ~= lastLoggedTradeStatus then
+            local extra = ""
+            if status == "StartTrade" then
+                extra = " lastOffer=" .. tostring(lastOfferTime or 0)
+            elseif status == "ReceivingRequest" and requestSender then
+                extra = " sender=" .. tostring(requestSender)
+            end
+            botLog("status", tostring(status) .. extra)
+            lastLoggedTradeStatus = status
+        end
+        if status == "None" and recovery.window == tradeWindowIndex and recovery.requestedAt > 0 then
+            tradeWindowClosed()
+            recovery.pendingAccept = nil
+            botLog("recovery", "closed window confirmed status=None")
+        end
+        if status == "ReceivingRequest" then
+            pendingRequestSince = pendingRequestSince or now
+            local waited = now - pendingRequestSince
+            local recentlyAccepted = (recovery.acceptedAt or 0) > 0 and (now - recovery.acceptedAt) < 6
+            if not requestHandlerActive and not pendingRecoverInFlight and not recentlyAccepted then
+                if requestSender and namesMatch(targetName, requestSender)
+                    and pendingRecoverAttempts == 0
+                    and (pendingRecoverAttemptAt == 0 or (now - pendingRecoverAttemptAt) >= 4)
+                then
+                    recoverPendingRequest(requestSender)
+                elseif requestSender and not namesMatch(targetName, requestSender) then
+                    botLog("action", "DeclineRequest recovered stranger=" .. tostring(requestSender))
+                    pcall(connectHandlers)
+                    pendingRequestSince = now
+                    pendingRecoverAttempts = 0
+                    skipTgOnce("DeclineRequest")
+                    botFireTrade("DeclineRequest", Trade.DeclineRequest)
+                elseif (lastRequestInvokeAt < pendingRequestSince or pendingRecoverAttempts > 0)
+                    and waited >= PENDING_REQUEST_BREAK_SEC
+                then
+                    botLog("gate", string.format("ReceivingRequest %.0fs with no SendRequest invoke -- declining for a resend", waited))
+                    pcall(connectHandlers)
+                    pendingRequestSince = now
+                    pendingRecoverAttempts = 0
+                    skipTgOnce("DeclineRequest")
+                    botFireTrade("DeclineRequest", Trade.DeclineRequest)
+                end
+            end
+        else
+            pendingRequestSince = nil
+            pendingRecoverAttempts = 0
+        end
+    end
+end
+
+local function pollTradeStatus()
+    while true do
+        pollTradeStatusStep()
+        task.wait(1.7)
+    end
+end
+
+local function monitorTrade()
+    while true do
+        task.wait(1)
+        if getgenv().stop or recovery.loading or (recovery.nextHopAt and tick() < recovery.nextHopAt) then continue end
+        local now = tick()
+        if tradeWindowAt and targetTradeWindow then
+            local noProgress = now - math.max(lastTradeProgressAt, tradeWindowAt)
+            local windowAge = now - tradeWindowAt
+            if recovery.window ~= tradeWindowIndex and (noProgress >= 120 or windowAge >= 300) then
+                recovery.window, recovery.requestedAt = tradeWindowIndex, now
+                recovery.pendingAccept = nil
+                recovery.nextRequestAt = now + 12
+                botLog("recovery", string.format("closing stalled target window age=%.1fs noProgress=%.1fs", windowAge, noProgress))
+                skipTgOnce("DeclineTrade")
+                pcall(botFireTrade, "DeclineTrade", Trade.DeclineTrade)
+            elseif recovery.window == tradeWindowIndex and now - recovery.requestedAt >= 30 then
+                botLog("recovery", "window closure unconfirmed; leaving once and preserving task")
+                if rotateBot("hop_window_recovery", 60) then continue end
+                recovery.requestedAt = now
+            end
+        elseif now - tradeStallClock >= TRADE_STALL_SEC then
+            botLog("timeout", "150s without trade progress; deleting task and returning to search")
+            telegramTrade("150 секунд без обмена", "За 150 секунд обмен с передатчиком не начался или не было прогресса. Бот удаляет пасту и возвращается к поиску следующего задания.")
+            if getgenv().stop or recovery.loading or tradeWindowAt or tick() - tradeStallClock < TRADE_STALL_SEC then continue end
+            local deleted = deletePaste(pasteId1)
+            botLog("timeout", "paste delete confirmed=" .. tostring(deleted))
+            if getgenv().stop or recovery.loading or tradeWindowAt or tick() - tradeStallClock < TRADE_STALL_SEC then continue end
+            if not deleted then
+                botLog("timeout", "paste removal unconfirmed; retrying in 10s without leaving this task")
+                task.wait(10)
+                continue
+            end
+            if rotateBot("hop_idle_timeout") then continue end
+            tradeStallClock = now
+        end
+    end
+end
+
+task.spawn(pollTradeStatus)
+task.spawn(monitorTrade)
