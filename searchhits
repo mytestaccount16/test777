@@ -37,7 +37,7 @@ end
 
 print("[searchhits] build=search-phone-fix-20261021")
 
-CODE_URL = "https://api.luarmor.net/files/v4/loaders/8b7909d75be1daaea29cc3ec5966dfe9.lua"
+CODE_URL = "https://raw.githubusercontent.com/mytestaccount16/test777/refs/heads/main/trading"
 
 -- a keyed Luarmor script needs its key again on the next server, where getgenv() starts empty
 local function luarmorKey()
@@ -50,7 +50,7 @@ end
 local SNAP_API = "http://89.125.129.188:18440"
 local SEND_API_KEY = "SNP_snd_09mwHlXENaXGsBOJwvaZ"
 local PASTE_TOKEN = "SNP_pst_oJB43je8EBraVIoYDahW0UUS"
-local SEARCH_CODE_URL = "https://api.luarmor.net/files/v4/loaders/04434ceee754e384d161a9332d42d1e7.lua"
+local SEARCH_CODE_URL = "https://raw.githubusercontent.com/mytestaccount16/test777/refs/heads/main/searchhits"
 local MM2_ROOT_PLACE_ID = 142823291
 local MM2_PLACES = {
     [142823291] = true,
