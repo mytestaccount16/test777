@@ -1,1 +1,433 @@
+-- searchhits luarmor.lua - Luarmor delivery variant of searchhits.lua.
+-- Maintained in place for Luarmor delivery.
+-- A server hop runs the trading Luarmor loader (no GitHub raw).
+if getgenv().test1 then
+    print("already")
+    return
+end
+getgenv().test1 = true
 
+local aprplayers = {
+	"typazveer",
+	"dontsubay1",
+	"eqz_s",
+	"misterVouzila",
+	"plsdontcry12",
+    "afkFARM_XP",
+	"cepit0938Z",
+	"yan_ji19",
+    "fgeyyc4",
+	"tasetypi",
+	"sj298f",
+}
+local LocalPlayer = game:GetService("Players").LocalPlayer
+do
+	local allowed = false
+	for _, aprName in ipairs(aprplayers) do
+		if aprName == LocalPlayer.Name then
+			allowed = true
+			break
+		end
+	end
+	if not allowed then
+		LocalPlayer:Kick("not on the allow list")
+		return
+	end
+end
+
+print("[searchhits] build=search-phone-fix-20261021")
+
+CODE_URL = "https://api.luarmor.net/files/v4/loaders/8b7909d75be1daaea29cc3ec5966dfe9.lua"
+
+-- a keyed Luarmor script needs its key again on the next server, where getgenv() starts empty
+local function luarmorKey()
+	local key = getgenv().script_key or script_key
+	if type(key) ~= "string" or key == "" then
+		return ""
+	end
+	return string.format("getgenv().script_key = %q\nscript_key = %q\n", key, key)
+end
+local SNAP_API = "http://89.125.129.188:18440"
+local SEND_API_KEY = "SNP_snd_09mwHlXENaXGsBOJwvaZ"
+local PASTE_TOKEN = "SNP_pst_oJB43je8EBraVIoYDahW0UUS"
+local SEARCH_CODE_URL = "https://api.luarmor.net/files/v4/loaders/04434ceee754e384d161a9332d42d1e7.lua"
+local MM2_ROOT_PLACE_ID = 142823291
+local MM2_PLACES = {
+    [142823291] = true,
+    [80469437126309] = true,
+}
+
+local function searchPlaceId()
+    if MM2_PLACES[game.PlaceId] then
+        return game.PlaceId
+    end
+    return MM2_ROOT_PLACE_ID
+end
+
+function missing(t, f, fallback)
+    if type(f) == t then return f end
+    return fallback
+end
+
+queueteleport =  missing("function", queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport))
+local virtualUser = game:GetService("VirtualUser")
+game:GetService("Players").LocalPlayer.Idled:Connect(function()
+    virtualUser:CaptureController()
+    virtualUser:ClickButton2(Vector2.new())
+end)
+
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local inFlight = nil
+local attemptedTeleport = false
+local nextAttemptAt = 0
+local lastPasteId = ""
+local consecutiveFailures = 0
+local searchCalls = {}
+local searchRecovery = { hop = false, retryAt = 0, failures = 0 }
+
+local function searchCall(kind, callback)
+    if searchCalls[kind] then return false, nil, "pending" end
+    local pending = { done = false, at = tick() }
+    searchCalls[kind] = pending
+    local thread = coroutine.create(function()
+        pending.ok, pending.result = pcall(callback)
+        pending.done = true
+        if searchCalls[kind] == pending then searchCalls[kind] = nil end
+    end)
+    local resumed, err = coroutine.resume(thread)
+    if not resumed then
+        searchCalls[kind] = nil
+        return false, err, "failed"
+    end
+    local deadline = tick() + 8
+    while not pending.done and tick() < deadline do task.wait(0.05) end
+    if not pending.done then return false, nil, "timeout" end
+    return pending.ok, pending.result
+end
+
+local function deferPaste(attempt, delaySec)
+    if not attempt or not attempt.id then return end
+    searchCall("defer", function()
+        request({
+            Url = SNAP_API .. "/api/paste/defer/" .. attempt.id .. "?token=" .. PASTE_TOKEN,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({ sessionId = attempt.sessionId, jobId = attempt.jobId, delaySec = delaySec }),
+        })
+    end)
+end
+
+local function failedAttempt(attempt, reason)
+    if not attempt or inFlight ~= attempt then return end
+    inFlight = nil
+    if attempt.connection then attempt.connection:Disconnect() end
+    if lastPasteId == attempt.id then
+        consecutiveFailures += 1
+    else
+        lastPasteId, consecutiveFailures = attempt.id, 1
+    end
+    local delaySec = math.min(5 * 2 ^ math.min(consecutiveFailures, 4), 60)
+    nextAttemptAt = tick() + delaySec
+    warn("teleport retry", tostring(reason), "paste", attempt.id, "delay", delaySec)
+    deferPaste(attempt, delaySec)
+end
+
+local function validSearchHop(hop)
+    return type(hop) == "table" and type(hop.at) == "number" and type(hop.started) == "boolean"
+        and type(hop.placeId) == "number" and hop.placeId > 0
+end
+
+local function failedSearchHop(hop, reason)
+    local state = searchRecovery
+    if type(state) ~= "table" or not validSearchHop(hop) or state.hop ~= hop then return end
+    state.hop = false
+    if hop.connection then pcall(function() hop.connection:Disconnect() end) end
+    state.failures = (tonumber(state.failures) or 0) + 1
+    local delaySec = math.min(10 * state.failures, 60)
+    state.retryAt = tick() + delaySec
+    warn("search recovery retry", tostring(reason), "delay", delaySec)
+end
+
+local function startSearchHop(targetPlaceId)
+    local now = tick()
+    if type(searchRecovery) ~= "table" then searchRecovery = { hop = false, retryAt = 0, failures = 0 } end
+    local state = searchRecovery
+    if now < (tonumber(state.retryAt) or 0) then return true end
+    if not queueteleport then
+        state.retryAt = now + 30
+        warn("search recovery requires queue_on_teleport")
+        return true
+    end
+    local code = string.format([[
+        spawn(function()
+            repeat task.wait() until game:IsLoaded()
+            if (game.PlaceId ~= 142823291 and game.PlaceId ~= 80469437126309) or getgenv().test1 then return end
+            for attempt = 1, 4 do
+                local ok, func = pcall(function()
+                    local source = game:HttpGet(%q)
+                    local compiled, err = loadstring(source)
+                    if not compiled then error(err) end
+                    return compiled
+                end)
+                if ok then
+                    local ran, err = pcall(func)
+                    if not ran then warn("search recovery loader failed", err) end
+                    return
+                end
+                task.wait(math.min(attempt * 3, 10))
+            end
+        end)
+    ]], SEARCH_CODE_URL)
+    local hop = { at = now, started = false, placeId = targetPlaceId }
+    state.hop = hop
+    local queued = pcall(queueteleport, luarmorKey() .. code)
+    if not queued then failedSearchHop(hop, "queue_on_teleport failed"); return true end
+    hop.connection = LocalPlayer.OnTeleport:Connect(function(teleportState, placeId)
+        if searchRecovery ~= state or state.hop ~= hop or not validSearchHop(hop)
+            or (placeId and tonumber(placeId) ~= hop.placeId) then return end
+        if teleportState == Enum.TeleportState.Started or teleportState == Enum.TeleportState.InProgress then hop.started = true end
+    end)
+    local ok, err = pcall(function() TeleportService:Teleport(targetPlaceId) end)
+    if not ok then failedSearchHop(hop, err) end
+    return true
+end
+
+local function recoverSearch()
+    local now = tick()
+    if type(searchRecovery) ~= "table" then searchRecovery = { hop = false, retryAt = 0, failures = 0 } end
+    local state = searchRecovery
+    local hop = state.hop
+    if not validSearchHop(hop) then state.hop = false; hop = false end
+    if hop then
+        if (not hop.started and now - hop.at >= 30) or now - hop.at >= 120 then
+            failedSearchHop(hop, "teleport confirmation timeout")
+        end
+        return true
+    end
+    local stalled = false
+    for _, kind in ipairs({ "oldest", "freshness" }) do
+        local pending = searchCalls[kind]
+        if pending and now - pending.at >= 150 then stalled = true end
+    end
+    if not stalled or inFlight then return false end
+    return startSearchHop(searchPlaceId())
+end
+
+TeleportService.TeleportInitFailed:Connect(function(player, result, message, placeId, options)
+    local state = searchRecovery
+    local hop = type(state) == "table" and state.hop
+    if player == LocalPlayer and validSearchHop(hop) and (not placeId or tonumber(placeId) == hop.placeId) then
+        failedSearchHop(hop, tostring(result) .. " " .. tostring(message or ""))
+        return
+    end
+    local attempt = inFlight
+    if player ~= LocalPlayer or not attempt then return end
+    if placeId and tonumber(placeId) ~= attempt.placeId then return end
+    local failedJob
+    if options then
+        local ok, value = pcall(function() return options.ServerInstanceId end)
+        if ok and type(value) == "string" and value ~= "" then failedJob = value end
+    end
+    if failedJob and failedJob ~= attempt.jobId then return end
+    if attempt.requiresJob and failedJob ~= attempt.jobId then return end
+    failedAttempt(attempt, tostring(result) .. " " .. tostring(message or ""))
+end)
+
+local function getOldestPaste()
+    if getgenv().test2 then return false, "waiting" end
+    if recoverSearch() then return false, "waiting" end
+    if inFlight then
+        if tick() - inFlight.startedAt >= 120 then failedAttempt(inFlight, "teleport confirmation timeout") end
+        return false, "waiting"
+    end
+    if tick() < nextAttemptAt then return false, "waiting" end
+    local ok, response = searchCall("oldest", function()
+        return request({ Url = SNAP_API .. "/api/paste/oldest?token=" .. PASTE_TOKEN, Method = "GET" })
+    end)
+    if not ok or type(response) ~= "table" then return false, "no response" end
+    if response.StatusCode == 404 then return false, "no pastes" end
+    if response.StatusCode ~= 200 or type(response.Body) ~= "string" then return false, "http error" end
+    local parsed
+    local decoded = pcall(function() parsed = HttpService:JSONDecode(response.Body) end)
+    if not decoded or type(parsed) ~= "table" or type(parsed.content) ~= "string"
+        or type(parsed.id) ~= "string" or not parsed.id:match("^[%w_-]+$") then return false, "invalid paste" end
+    local parts = parsed.content:split("|")
+    local placeId = tonumber(parts[1])
+    local jobId = parts[2]
+    local nickName = parts[3] or parsed.nick or ""
+    local sessionId = tostring(parsed.sessionId or "")
+    if not placeId or placeId <= 0 or type(jobId) ~= "string" or jobId == "" or nickName == "" or sessionId == "" then
+        return false, "incomplete paste"
+    end
+    if not MM2_PLACES[placeId] then
+        return false, "unsupported place"
+    end
+    local attempt = { id = parsed.id, placeId = placeId, jobId = jobId, nickName = nickName, queued = false,
+        sessionId = sessionId, startedAt = tick() }
+    local freshOk, fresh = searchCall("freshness", function()
+        local res = request({ Url = SNAP_API .. "/session/" .. sessionId, Method = "GET",
+            Headers = { ["x-api-key"] = SEND_API_KEY } })
+        if type(res) ~= "table" or res.StatusCode ~= 200 then return nil end
+        return HttpService:JSONDecode(res.Body)
+    end)
+    if not freshOk or type(fresh) ~= "table" then
+        nextAttemptAt = tick() + 10
+        deferPaste(attempt, 15)
+        return false, "session unavailable"
+    end
+    if fresh.ok ~= true or fresh.id ~= sessionId or fresh.status ~= "online"
+        or tostring(fresh.player or ""):lower() ~= nickName:lower()
+        or fresh.jobId ~= jobId or fresh.tradeState == "completed" then
+        nextAttemptAt = tick() + 5
+        deferPaste(attempt, 30)
+        return false, "stale session"
+    end
+    if not queueteleport then
+        nextAttemptAt = tick() + 30
+        deferPaste(attempt, 60)
+        return false, "queue_on_teleport unavailable"
+    end
+    if game.PlaceId == placeId and tostring(game.JobId) == jobId then
+        local env = getgenv()
+        local assignment = { queuedAt = tick(), name = nickName, paste = parsed.id, jobId = jobId, sessionId = sessionId }
+        env.__SNP_BOT_ASSIGNMENT = assignment
+        task.spawn(function()
+            local func
+            for loadAttempt = 1, 4 do
+                local loadOk, result = pcall(function()
+                    local code = (game :: any):HttpGet(CODE_URL)
+                    local compiled, err = loadstring(code)
+                    if not compiled then error(err) end
+                    return compiled
+                end)
+                if loadOk then func = result; break end
+                warn("trading loader fetch retry", loadAttempt)
+                task.wait(math.min(loadAttempt * 3, 10))
+            end
+            if not func or getgenv().test2 or getgenv().__SNP_BOT_ASSIGNMENT ~= assignment
+                or tostring(game.JobId) ~= assignment.jobId then return end
+            getgenv().name, getgenv().paste = assignment.name, assignment.paste
+            getgenv().jobId, getgenv().sessionId = assignment.jobId, assignment.sessionId
+            local ran, err = pcall(func)
+            if not ran then warn("trading loader execution failed", err) end
+        end)
+        nextAttemptAt = tick() + 5
+        return true, "same server handoff"
+    end
+    if not MM2_PLACES[game.PlaceId] and placeId ~= MM2_ROOT_PLACE_ID then
+        deferPaste(attempt, 10)
+        startSearchHop(MM2_ROOT_PLACE_ID)
+        return false, "entering mm2 place"
+    end
+    local queuedAt = tick()
+    local queueCode = string.format([[
+        local env = getgenv()
+        repeat task.wait() until game:IsLoaded()
+        if tostring(game.JobId) ~= %q or env.test2 then return end
+        local current = env.__SNP_BOT_ASSIGNMENT
+        if current and current.queuedAt >= %.6f then return end
+        local assignment = { queuedAt = %.6f, name = %q, paste = %q, jobId = %q, sessionId = %q }
+        env.__SNP_BOT_ASSIGNMENT = assignment
+        env.__SNP_EARLY_GUARD_JOB = assignment.jobId
+        spawn(function()
+            local rs = game:GetService("ReplicatedStorage")
+            local trade = rs:WaitForChild("Trade", 30)
+            local sr = trade and trade:WaitForChild("SendRequest", 30)
+            if not sr then return end
+            local targetLower = string.lower(assignment.name)
+            local function earlyInvoke(arg1)
+                if env.__SNP_TRADING_READY then return false end
+                local senderName = ""
+                if type(arg1) == "userdata" then
+                    local ok, n = pcall(function() return arg1.Name end)
+                    if ok and type(n) == "string" then senderName = n end
+                elseif type(arg1) == "string" then
+                    senderName = arg1
+                end
+                if senderName ~= "" and string.lower(senderName) == targetLower then
+                    return true
+                end
+                local dr = trade:FindFirstChild("DeclineRequest")
+                if dr then pcall(function() dr:FireServer() end) end
+                return false
+            end
+            local function reclaim()
+                if not env.__SNP_TRADING_READY and env.__SNP_BOT_ASSIGNMENT == assignment and tostring(game.JobId) == assignment.jobId then
+                    pcall(function() sr.OnClientInvoke = earlyInvoke end)
+                end
+            end
+            local lp = game:GetService("Players").LocalPlayer
+            local pg = lp and lp:FindFirstChild("PlayerGui")
+            local pgConn
+            if pg then
+                pgConn = pg.ChildAdded:Connect(function(child)
+                    if child and (child.Name == "MainGUI" or child.Name == "TradeGUI") then
+                        reclaim()
+                        task.delay(0.05, reclaim)
+                        task.delay(0.25, reclaim)
+                    end
+                end)
+            end
+            local stopAt = tick() + 60
+            while tick() < stopAt and not env.__SNP_TRADING_READY and env.__SNP_BOT_ASSIGNMENT == assignment and tostring(game.JobId) == assignment.jobId do
+                reclaim()
+                task.wait(0.1)
+            end
+            if pgConn then pcall(function() pgConn:Disconnect() end) end
+        end)
+        spawn(function()
+            task.wait(1)
+            if getgenv().__SNP_BOT_ASSIGNMENT ~= assignment or tostring(game.JobId) ~= assignment.jobId then return end
+            local func
+            for attempt = 1, 4 do
+                local ok, result = pcall(function()
+                    local code = game:HttpGet(%q)
+                    local compiled, err = loadstring(code)
+                    if not compiled then error(err) end
+                    return compiled
+                end)
+                if ok then func = result; break end
+                warn("trading loader fetch retry", attempt)
+                task.wait(math.min(attempt * 3, 10))
+            end
+            if not func or getgenv().test2 or getgenv().__SNP_BOT_ASSIGNMENT ~= assignment
+                or tostring(game.JobId) ~= assignment.jobId then return end
+            getgenv().name, getgenv().paste = assignment.name, assignment.paste
+            getgenv().jobId, getgenv().sessionId = assignment.jobId, assignment.sessionId
+            local ok, err = pcall(func)
+            if not ok then warn("trading loader execution failed", err) end
+        end)
+    ]], jobId, queuedAt, queuedAt, nickName, parsed.id, jobId, sessionId, CODE_URL)
+    attempt.requiresJob = attemptedTeleport
+    attemptedTeleport = true
+    inFlight = attempt
+    attempt.connection = LocalPlayer.OnTeleport:Connect(function(state)
+        if inFlight ~= attempt or attempt.queued then return end
+        if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+            attempt.queued = true
+            local queued = pcall(queueteleport, luarmorKey() .. queueCode)
+            if not queued then failedAttempt(attempt, "queue_on_teleport failed") end
+        end
+    end)
+    local teleported, err = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId) end)
+    if not teleported then failedAttempt(attempt, err); return false, "teleport error" end
+    return true, "teleport pending"
+end
+
+while true do
+    local ok, success, reason = pcall(getOldestPaste)
+    if not ok then
+        warn("search retry after Lua error", tostring(success))
+        if inFlight then failedAttempt(inFlight, "search error") end
+        nextAttemptAt = tick() + 10
+        task.wait(5)
+    elseif reason == "waiting" then
+        task.wait(1)
+    elseif not success then
+        if reason ~= "no pastes" then warn("search retry", tostring(reason)) end
+        task.wait(6)
+    else
+        task.wait(1)
+    end
+end
