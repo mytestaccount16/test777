@@ -32,7 +32,7 @@ function missing(t, f, fallback)
 end
 
 queueteleport =  missing("function", queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport))
-codeUrl = "https://api.luarmor.net/files/v4/loaders/04434ceee754e384d161a9332d42d1e7.lua"
+codeUrl = "https://raw.githubusercontent.com/mytestaccount16/test777/refs/heads/main/searchhits"
 local SEARCH_PLACE_ID = 142823291
 
 -- a keyed Luarmor script needs its key again on the next server, where getgenv() starts empty
