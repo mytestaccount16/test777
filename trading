@@ -98,6 +98,7 @@ local tradeLogSeq = 0
 local tradeLogWorkerRunning = false
 local tradeLogFlushScheduled = false
 local tradeLogLeaveBound = false
+local tradeLogFinalized = false
 local lastLoggedTradeStatus = nil
 local lastOfferTime = 0
 local selfTradeEchoUntil = 0
@@ -196,13 +197,19 @@ local function tradeLogEnqueuePayload(payload)
 end
 
 local function tradeLogEnqueueBuffer(finalize)
+	if tradeLogFinalized then return end
 	if #tradeLogBuf > 0 then
 		local batch = tradeLogBuf
 		tradeLogBuf = {}
 		tradeLogSeq += 1
-		tradeLogEnqueuePayload(tradeLogBuildPayload(tradeLogBatchArray(batch), tradeLogSeq, false))
+		if finalize then
+			tradeLogFinalized = true
+		end
+		tradeLogEnqueuePayload(tradeLogBuildPayload(tradeLogBatchArray(batch), tradeLogSeq, finalize == true))
+		return
 	end
 	if finalize then
+		tradeLogFinalized = true
 		tradeLogEnqueuePayload(tradeLogBuildPayload({}, tradeLogSeq, true))
 	end
 end
@@ -226,7 +233,7 @@ local function tradeLogPump()
 			end
 		end
 		tradeLogWorkerRunning = false
-		if #tradeLogBuf > 0 then
+		if #tradeLogBuf > 0 and not tradeLogFinalized then
 			tradeLogEnqueueBuffer(false)
 			tradeLogPump()
 		end
@@ -239,6 +246,7 @@ local function tradeLogFlush(finalize)
 end
 
 local function tradeLogSchedule(finalize)
+	if tradeLogFinalized then return end
 	if finalize then
 		tradeLogFlush(true)
 		return
@@ -280,6 +288,7 @@ local function botLogStamp()
 end
 
 local function botLog(cat, msg)
+	if tradeLogFinalized then return end
 	local marker = ""
 	if tradeWindowAt then
 		marker = string.format(" w=%d t=+%.2fs", tradeWindowIndex, tick() - tradeWindowAt)
@@ -339,6 +348,7 @@ local function bindBotLogLeave()
 end
 
 local function finalizeBotLog(reason)
+	if tradeLogFinalized then return end
 	if reason then
 		botLog("shutdown", tostring(reason))
 	end
@@ -531,7 +541,8 @@ local function deletePaste(pasteId)
         pcall(function() parsed = HttpService:JSONDecode(response.Body) end)
         if parsed and parsed.ok then
             print("✅ Паста удалена:", pasteId)
-            finalizeBotLog("deletePaste")
+            botLog("paste", "deleted paste=" .. tostring(pasteId))
+            tradeLogFlush(false)
             return true
         end
     end
@@ -597,14 +608,17 @@ local function rotateBot(reason, delaySec)
 		return false
 	end
 	botLog("shutdown_pending", tostring(reason))
-	tradeLogFlush(false)
 	local ok, err = pcall(function() TeleportService:Teleport(targetPlaceId) end)
 	if not ok then
 		getgenv().stop = false
 		recovery.hop = nil
 		recovery.nextHopAt = tick() + 10
 		botLog("recovery", "hop failed: " .. tostring(err))
+		tradeLogFlush(false)
 	else
+		if getgenv().stop and recovery.hop == hop then
+			finalizeBotLog("rotate:" .. tostring(reason))
+		end
 		task.delay(30, function()
 			if recovery.hop ~= hop or hop.started or not getgenv().stop
 				or game.JobId ~= hop.job or game.PlaceId ~= hop.place then return end
@@ -882,7 +896,7 @@ local function rebuildGoodItemsFromMm2(items)
 		end
 		local offerable = isPlannedItemOfferable(dataId, {
 			Category = category, Rarity = row.Rarity or row.rarity,
-			Value = value, Tradeable = tradeable,
+			Value = value, Tradeable = tradeable, TradeCleared = true,
 		})
 		local policy = offerable == true and "allow" or offerable == false and "exclude" or "pending"
 		policyItems[category] = policyItems[category] or {}
@@ -951,15 +965,36 @@ local PLAN_BLOCK_IDS = {
 	["Synthwave_Ancient"] = true,
 }
 local tradePlan = nil
--- Temporary owner exclusion, 2026-10-30. Clear alongside sender/backend.
-local TEMPORARY_HALLOWEEN_2026_IDS = {
-	Emberbow = true, EmberbowChroma = true,
-	Emberscythe = true,
+-- Dynamic per-player trade-locked weapons (MM2 TradeLockedItems; cleared by TradeCleared attribute).
+local TRADE_LOCKED_ITEMS = {
 	Embersickle = true, EmbersickleChroma = true,
-	Immortal = true, ImmortalChroma = true,
-	Mortal = true, MortalChroma = true,
+	Emberbow = true, EmberbowChroma = true,
+	Emberscythe = true, EmberscytheChroma = true,
+	Lollipop = true, LollipopChroma = true,
+	Gingerspray = true, GingersprayChroma = true,
+	CookieGun = true, CookieGunChroma = true,
+	MintHammer = true, MintHammerChroma = true,
 }
+local NATIVE_MISC_IDS = {
+	["Candies"] = true,
+	["Candies2017"] = true,
+	["FertilizerBox"] = true,
+	["Gift"] = true,
+	["Key"] = true,
+	["SkeletonKey"] = true,
+	["SnowflakeKey"] = true,
+	["WrapPaperBoxBlue"] = true,
+	["WrapPaperBoxGold"] = true,
+	["WrapPaperBoxGreen"] = true,
+	["WrapPaperBoxPurple"] = true,
+	["WrapPaperBoxRed"] = true,
+	["WrapPaperBoxUltra"] = true,
+}
+local function isNonSkinItem(dataId, category)
+	return category == "Weapons" and NATIVE_MISC_IDS[dataId] == true
+end
 local tradePolicies = nil
+local planTradeCleared = false
 local planState = { status = "retry", reason = "not_loaded", nextAttempt = 0, refreshAt = 0, failures = 0, metadataSince = nil :: number? }
 
 isPlannedItemOfferable = function(dataId, meta)
@@ -969,7 +1004,8 @@ isPlannedItemOfferable = function(dataId, meta)
 		return false
 	end
 	meta = type(meta) == "table" and meta or {}
-	if meta.Category == "Weapons" and TEMPORARY_HALLOWEEN_2026_IDS[dataId] then return false end
+	if meta.Category == "Weapons" and TRADE_LOCKED_ITEMS[dataId] and meta.TradeCleared ~= true then return false end
+	if isNonSkinItem(dataId, meta.Category) then return false end
 	if meta.Tradeable == false then return false end
 	local rarity = tostring(meta.Rarity or "")
 	local category = tostring(meta.Category or "")
@@ -1043,6 +1079,7 @@ local function loadTradePlan()
 		end
 		return false, status
 	end
+	local parsedTradeCleared = parsed.tradeCleared == true
 	local rows = legacy and parsed.tradeItems or parsed.items
 	local plan = {}
 	local policies = {}
@@ -1064,7 +1101,13 @@ local function loadTradePlan()
 			break
 		end
 		count += 1
-		local offerable = isPlannedItemOfferable(row.DataID, row)
+		local offerable = isPlannedItemOfferable(row.DataID, {
+			Category = row.Category,
+			Rarity = row.Rarity,
+			Value = row.Value,
+			Tradeable = row.Tradeable,
+			TradeCleared = parsedTradeCleared,
+		})
 		local policy = offerable == true and "allow" or offerable == false and "exclude" or "pending"
 		policies[row.Category] = policies[row.Category] or {}
 		local variants = policies[row.Category][row.DataID] or {}
@@ -1105,6 +1148,31 @@ local function loadTradePlan()
 		policies[row.Category][row.DataID] = variants
 	end
 	if type(excluded) == "table" and excludedCount ~= #excluded then complete = false end
+	local nonSkin = parsed.nonSkinItems
+	if nonSkin ~= nil and type(nonSkin) ~= "table" then complete = false end
+	local nonSkinCount = 0
+	for index, row in pairs(type(nonSkin) == "table" and nonSkin or {}) do
+		local amount = type(row) == "table" and tonumber(row.Amount)
+		if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #nonSkin
+			or type(row) ~= "table" or type(row.DataID) ~= "string" or row.DataID == ""
+			or (row.Category ~= "Weapons" and row.Category ~= "Pets")
+			or (row.Amount ~= nil and (not amount or amount < 1 or amount >= math.huge or amount % 1 ~= 0))
+		then
+			complete = false
+			break
+		end
+		nonSkinCount += 1
+		policies[row.Category] = policies[row.Category] or {}
+		local variants = policies[row.Category][row.DataID] or {}
+		if (variants[false] and variants[false] ~= "exclude") or (variants[true] and variants[true] ~= "exclude") then
+			complete = false
+			break
+		end
+		variants[false] = "exclude"
+		variants[true] = "exclude"
+		policies[row.Category][row.DataID] = variants
+	end
+	if type(nonSkin) == "table" and nonSkinCount ~= #nonSkin then complete = false end
 	if not complete or count ~= #rows or (parsed.planStatus == "confirmed_empty" and count ~= 0) then
 		planState.status, planState.reason = "retry", "incomplete_plan"
 		planState.failures += 1
@@ -1114,11 +1182,23 @@ local function loadTradePlan()
 	end
 	tradePlan = plan
 	tradePolicies = policies
+	planTradeCleared = parsedTradeCleared
 	planState.status, planState.reason = "ready", "validated"
 	planState.failures, planState.nextAttempt = 0, 0
 	planState.refreshAt = tick() + 15
 	botLog("target", "session trade plan loaded")
 	return true
+end
+
+local function isTargetTradeCleared()
+	if tradePolicies ~= nil then
+		return planTradeCleared == true
+	end
+	local ok, cleared = pcall(function()
+		local targetPlayer = Players and Players:FindFirstChild(targetName)
+		return targetPlayer ~= nil and targetPlayer:GetAttribute("TradeCleared") == true
+	end)
+	return ok and cleared == true
 end
 
 local function hasTargetItems(result)
@@ -1145,10 +1225,12 @@ local function hasTargetItems(result)
 	local pending = false
 	local temporarilyExcluded = false
 	local policies = tradePolicies or goodItemSet
+	local targetCleared = isTargetTradeCleared()
 	for category, items in pairs(counts) do
 		for dataId, amount in pairs(items) do
 			if amount <= 0 then continue end
-			if category == "Weapons" and TEMPORARY_HALLOWEEN_2026_IDS[dataId] then
+			if isNonSkinItem(dataId, category) then continue end
+			if category == "Weapons" and TRADE_LOCKED_ITEMS[dataId] and not targetCleared then
 				temporarilyExcluded = true
 				continue
 			end
@@ -1167,7 +1249,7 @@ local function hasTargetItems(result)
 			end
 			if policy == "allow" then
 				found = true
-			elseif policy ~= "exclude" and isPlannedItemOfferable(dataId, { Category = category }) ~= false then
+			elseif policy ~= "exclude" and isPlannedItemOfferable(dataId, { Category = category, TradeCleared = targetCleared }) ~= false then
 				pending = true
 			end
 		end
