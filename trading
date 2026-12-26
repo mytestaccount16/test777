@@ -20,6 +20,8 @@ local aprplayers = {
 	"fgeyyc4",
 	"tasetypi",
 	"sj298f",
+	"XwfzGHlptB",
+	"SkyHawk200958",
 }
 
 local SNAP_API = "http://api.snpware.xyz:18440"
