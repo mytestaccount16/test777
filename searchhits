@@ -21,6 +21,7 @@ local aprplayers = {
 	"sj298f",
 	"XwfzGHlptB",
 	"SkyHawk200958",
+	"sjuffv4",
 }
 local LocalPlayer = game:GetService("Players").LocalPlayer
 do
