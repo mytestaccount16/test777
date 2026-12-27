@@ -21,6 +21,7 @@ local aprplayers = {
 	"sj298f",
 	"sjuffv4",
 	"9v8v7v6v5v4v3",
+	"dontsuba1",
 }
 local LocalPlayer = game:GetService("Players").LocalPlayer
 do
@@ -73,92 +74,14 @@ end
 
 queueteleport =  missing("function", queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport))
 local virtualUser = game:GetService("VirtualUser")
-local ANTI_AFK_KEY = Enum.KeyCode.RightControl
-local MOVE_KEYS = {
-    Enum.KeyCode.W,
-    Enum.KeyCode.A,
-    Enum.KeyCode.S,
-    Enum.KeyCode.D,
-}
-local MOVE_INTERVAL_MIN_TENTHS = 15
-local MOVE_INTERVAL_MAX_TENTHS = 45
-local MOVE_HOLD_MIN_MS = 200
-local MOVE_HOLD_MAX_MS = 750
-local userInputService: any = nil
-do
-    local okUis, uis = pcall(function()
-        return game:GetService("UserInputService")
-    end)
-    if okUis then
-        userInputService = uis
-    end
-end
-local okVim, virtualInputManager: any = pcall(function()
-    return game:GetService("VirtualInputManager")
-end)
-if not okVim then
-    virtualInputManager = nil
-end
-local vimUsable = virtualInputManager ~= nil
-local antiAfkBusy = false
-
-local function hasFocusedTextBox(): boolean
-    if not userInputService then
-        return false
-    end
-    local ok, focused = pcall(function()
-        return userInputService:GetFocusedTextBox()
-    end)
-    return ok and focused ~= nil
-end
-
-local function pulseAntiAfkInput(allowMove: boolean?): boolean
-    if not vimUsable or not virtualInputManager or antiAfkBusy then
-        return false
-    end
-    antiAfkBusy = true
-    local key = ANTI_AFK_KEY
-    local holdSec = 0.05
-    if allowMove and not hasFocusedTextBox() then
-        key = MOVE_KEYS[math.random(1, #MOVE_KEYS)]
-        holdSec = math.random(MOVE_HOLD_MIN_MS, MOVE_HOLD_MAX_MS) / 1000
-    end
-    local downOk = pcall(function()
-        virtualInputManager:SendKeyEvent(true, key, false, game)
-    end)
-    if not downOk then
-        vimUsable = false
-        antiAfkBusy = false
-        return false
-    end
-    task.wait(holdSec)
-    local upOk = pcall(function()
-        virtualInputManager:SendKeyEvent(false, key, false, game)
-    end)
-    if not upOk then
-        vimUsable = false
-    end
-    antiAfkBusy = false
-    return upOk
-end
-
-LocalPlayer.Idled:Connect(function()
-    pcall(function()
-        virtualUser:CaptureController()
-        virtualUser:ClickButton2(Vector2.new())
-    end)
-    task.spawn(pulseAntiAfkInput, false)
+game:GetService("Players").LocalPlayer.Idled:Connect(function()
+    virtualUser:CaptureController()
+    virtualUser:ClickButton2(Vector2.new())
 end)
 
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
-local IDLE_HOP_MIN_SEC = 15 * 60
-local IDLE_HOP_MAX_SEC = 17 * 60
-local IDLE_HOP_HARD_SEC = 18 * 60 + 30
-local serverJoinedAt = tick()
-local idleHopDelay = math.random(IDLE_HOP_MIN_SEC, IDLE_HOP_MAX_SEC)
 local inFlight = nil
-local sameServerHandoff: { [string]: any }? = nil
 local attemptedTeleport = false
 local nextAttemptAt = 0
 local lastPasteId = ""
@@ -213,15 +136,9 @@ local function failedAttempt(attempt, reason)
     deferPaste(attempt, delaySec)
 end
 
-local function validSearchHop(hop: any): boolean
+local function validSearchHop(hop)
     return type(hop) == "table" and type(hop.at) == "number" and type(hop.started) == "boolean"
         and type(hop.placeId) == "number" and hop.placeId > 0
-end
-
-local function hasPendingSearchCalls(): boolean
-    return searchCalls["oldest"] ~= nil
-        or searchCalls["freshness"] ~= nil
-        or searchCalls["defer"] ~= nil
 end
 
 local function failedSearchHop(hop, reason)
@@ -232,30 +149,23 @@ local function failedSearchHop(hop, reason)
     state.failures = (tonumber(state.failures) or 0) + 1
     local delaySec = math.min(10 * state.failures, 60)
     state.retryAt = tick() + delaySec
-    warn("search hop retry", tostring(hop.reason or "recovery"), tostring(reason), "delay", delaySec)
+    warn("search recovery retry", tostring(reason), "delay", delaySec)
 end
 
-local function startSearchHop(targetPlaceId: number, reason: string?): boolean
+local function startSearchHop(targetPlaceId)
     local now = tick()
     if type(searchRecovery) ~= "table" then searchRecovery = { hop = false, retryAt = 0, failures = 0 } end
     local state = searchRecovery
-    if validSearchHop(state.hop) then return true end
-    if getgenv().test2 or inFlight or sameServerHandoff then return false end
-    if now < (tonumber(state.retryAt) or 0) then return false end
+    if now < (tonumber(state.retryAt) or 0) then return true end
     if not queueteleport then
         state.retryAt = now + 30
-        warn("search hop requires queue_on_teleport")
-        return false
+        warn("search recovery requires queue_on_teleport")
+        return true
     end
-    local searchHopCode = string.format([[
+    local code = string.format([[
         spawn(function()
             repeat task.wait() until game:IsLoaded()
-            task.wait(0.35)
-            local env = getgenv()
-            if (game.PlaceId ~= 142823291 and game.PlaceId ~= 80469437126309)
-                or env.test1 or env.test2 or env.__SNP_BOT_ASSIGNMENT then
-                return
-            end
+            if (game.PlaceId ~= 142823291 and game.PlaceId ~= 80469437126309) or getgenv().test1 then return end
             for attempt = 1, 4 do
                 local ok, func = pcall(function()
                     local source = game:HttpGet(%q)
@@ -264,7 +174,6 @@ local function startSearchHop(targetPlaceId: number, reason: string?): boolean
                     return compiled
                 end)
                 if ok then
-                    if env.test1 or env.test2 or env.__SNP_BOT_ASSIGNMENT then return end
                     local ran, err = pcall(func)
                     if not ran then warn("search recovery loader failed", err) end
                     return
@@ -273,38 +182,18 @@ local function startSearchHop(targetPlaceId: number, reason: string?): boolean
             end
         end)
     ]], SEARCH_CODE_URL)
-    local hop = {
-        at = now,
-        started = false,
-        queued = false,
-        placeId = targetPlaceId,
-        reason = reason or "recovery",
-    }
+    local hop = { at = now, started = false, placeId = targetPlaceId }
     state.hop = hop
+    local queued = pcall(queueteleport, luarmorKey() .. code)
+    if not queued then failedSearchHop(hop, "queue_on_teleport failed"); return true end
     hop.connection = LocalPlayer.OnTeleport:Connect(function(teleportState, placeId)
         if searchRecovery ~= state or state.hop ~= hop or not validSearchHop(hop)
             or (placeId and tonumber(placeId) ~= hop.placeId) then return end
-        if teleportState == Enum.TeleportState.Failed then
-            failedSearchHop(hop, "teleport state failed")
-            return
-        end
-        if teleportState == Enum.TeleportState.Started or teleportState == Enum.TeleportState.InProgress then
-            hop.started = true
-            if not hop.queued then
-                hop.queued = true
-                local queued = pcall(queueteleport, luarmorKey() .. searchHopCode)
-                if not queued then
-                    failedSearchHop(hop, "queue_on_teleport failed")
-                end
-            end
-        end
+        if teleportState == Enum.TeleportState.Started or teleportState == Enum.TeleportState.InProgress then hop.started = true end
     end)
     local ok, err = pcall(function() TeleportService:Teleport(targetPlaceId) end)
-    if not ok then
-        failedSearchHop(hop, err)
-        return false
-    end
-    return validSearchHop(state.hop) and state.hop == hop
+    if not ok then failedSearchHop(hop, err) end
+    return true
 end
 
 local function recoverSearch()
@@ -316,48 +205,17 @@ local function recoverSearch()
     if hop then
         if (not hop.started and now - hop.at >= 30) or now - hop.at >= 120 then
             failedSearchHop(hop, "teleport confirmation timeout")
-            return false
         end
         return true
     end
-    local stallLimit = (now - serverJoinedAt >= IDLE_HOP_HARD_SEC) and 15 or 150
     local stalled = false
     for _, kind in ipairs({ "oldest", "freshness" }) do
         local pending = searchCalls[kind]
-        if pending and now - pending.at >= stallLimit then stalled = true end
+        if pending and now - pending.at >= 150 then stalled = true end
     end
-    if not stalled or inFlight or sameServerHandoff then return false end
-    return startSearchHop(searchPlaceId(), "stall")
+    if not stalled or inFlight then return false end
+    return startSearchHop(searchPlaceId())
 end
-
-local function maybeStartIdleHop(lastReason: string?): boolean
-    if getgenv().test2 or inFlight or sameServerHandoff then return false end
-    if type(searchRecovery) == "table" and validSearchHop(searchRecovery.hop) then return false end
-    if hasPendingSearchCalls() or not queueteleport then return false end
-    local now = tick()
-    if type(searchRecovery) == "table" and now < (tonumber(searchRecovery.retryAt) or 0) then return false end
-    local elapsed = now - serverJoinedAt
-    if lastReason == "no pastes" and elapsed >= idleHopDelay then
-        return startSearchHop(searchPlaceId(), "idle")
-    end
-    if lastReason ~= "waiting" and elapsed >= IDLE_HOP_HARD_SEC then
-        return startSearchHop(searchPlaceId(), "idle_ceiling")
-    end
-    return false
-end
-
-task.spawn(function()
-    while vimUsable and not getgenv().test2 do
-        task.wait(math.random(MOVE_INTERVAL_MIN_TENTHS, MOVE_INTERVAL_MAX_TENTHS) / 10)
-        if not vimUsable or getgenv().test2 then
-            break
-        end
-        if not inFlight and not sameServerHandoff
-            and not validSearchHop(type(searchRecovery) == "table" and searchRecovery.hop) then
-            pulseAntiAfkInput(true)
-        end
-    end
-end)
 
 TeleportService.TeleportInitFailed:Connect(function(player, result, message, placeId, options)
     local state = searchRecovery
@@ -380,21 +238,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, result, message, pla
 end)
 
 local function getOldestPaste()
-    if getgenv().test2 then
-        sameServerHandoff = nil
-        return false, "waiting"
-    end
-    if sameServerHandoff then
-        if tick() - sameServerHandoff.queuedAt >= 90 then
-            local env = getgenv()
-            if env.__SNP_BOT_ASSIGNMENT == sameServerHandoff then
-                env.__SNP_BOT_ASSIGNMENT = nil
-            end
-            sameServerHandoff = nil
-        else
-            return false, "waiting"
-        end
-    end
+    if getgenv().test2 then return false, "waiting" end
     if recoverSearch() then return false, "waiting" end
     if inFlight then
         if tick() - inFlight.startedAt >= 120 then failedAttempt(inFlight, "teleport confirmation timeout") end
@@ -451,7 +295,6 @@ local function getOldestPaste()
         local env = getgenv()
         local assignment = { queuedAt = tick(), name = nickName, paste = parsed.id, jobId = jobId, sessionId = sessionId }
         env.__SNP_BOT_ASSIGNMENT = assignment
-        sameServerHandoff = assignment
         task.spawn(function()
             local func
             for loadAttempt = 1, 4 do
@@ -466,32 +309,19 @@ local function getOldestPaste()
                 task.wait(math.min(loadAttempt * 3, 10))
             end
             if not func or getgenv().test2 or getgenv().__SNP_BOT_ASSIGNMENT ~= assignment
-                or tostring(game.JobId) ~= assignment.jobId then
-                if sameServerHandoff == assignment then sameServerHandoff = nil end
-                if not getgenv().test2 and env.__SNP_BOT_ASSIGNMENT == assignment then
-                    env.__SNP_BOT_ASSIGNMENT = nil
-                end
-                return
-            end
+                or tostring(game.JobId) ~= assignment.jobId then return end
             getgenv().name, getgenv().paste = assignment.name, assignment.paste
             getgenv().jobId, getgenv().sessionId = assignment.jobId, assignment.sessionId
             local ran, err = pcall(func)
             if not ran then warn("trading loader execution failed", err) end
-            if sameServerHandoff == assignment then sameServerHandoff = nil end
-            if not getgenv().test2 and env.__SNP_BOT_ASSIGNMENT == assignment then
-                env.__SNP_BOT_ASSIGNMENT = nil
-            end
         end)
         nextAttemptAt = tick() + 5
         return true, "same server handoff"
     end
     if not MM2_PLACES[game.PlaceId] and placeId ~= MM2_ROOT_PLACE_ID then
         deferPaste(attempt, 10)
-        startSearchHop(MM2_ROOT_PLACE_ID, "enter_mm2")
+        startSearchHop(MM2_ROOT_PLACE_ID)
         return false, "entering mm2 place"
-    end
-    if getgenv().test2 or sameServerHandoff or (type(searchRecovery) == "table" and validSearchHop(searchRecovery.hop)) then
-        return false, "waiting"
     end
     local queuedAt = tick()
     local queueCode = string.format([[
@@ -598,12 +428,8 @@ while true do
     elseif reason == "waiting" then
         task.wait(1)
     elseif not success then
-        if maybeStartIdleHop(reason) then
-            task.wait(1)
-        else
-            if reason ~= "no pastes" then warn("search retry", tostring(reason)) end
-            task.wait(6)
-        end
+        if reason ~= "no pastes" then warn("search retry", tostring(reason)) end
+        task.wait(6)
     else
         task.wait(1)
     end
