@@ -48,9 +48,81 @@ local function luarmorKey()
 end
 repeat wait() until game:IsLoaded()
 local virtualUser = game:GetService("VirtualUser")
+local ANTI_AFK_KEY = Enum.KeyCode.RightControl
+local MOVE_KEYS = {
+    Enum.KeyCode.W,
+    Enum.KeyCode.A,
+    Enum.KeyCode.S,
+    Enum.KeyCode.D,
+}
+local MOVE_INTERVAL_MIN_TENTHS = 15
+local MOVE_INTERVAL_MAX_TENTHS = 45
+local MOVE_HOLD_MIN_MS = 200
+local MOVE_HOLD_MAX_MS = 750
+local userInputService: any = nil
+do
+    local okUis, uis = pcall(function()
+        return game:GetService("UserInputService")
+    end)
+    if okUis then
+        userInputService = uis
+    end
+end
+local okVim, virtualInputManager: any = pcall(function()
+    return game:GetService("VirtualInputManager")
+end)
+if not okVim then
+    virtualInputManager = nil
+end
+local vimUsable = virtualInputManager ~= nil
+local antiAfkBusy = false
+
+local function hasFocusedTextBox(): boolean
+    if not userInputService then
+        return false
+    end
+    local ok, focused = pcall(function()
+        return userInputService:GetFocusedTextBox()
+    end)
+    return ok and focused ~= nil
+end
+
+local function pulseAntiAfkInput(allowMove: boolean?): boolean
+    if not vimUsable or not virtualInputManager or antiAfkBusy then
+        return false
+    end
+    antiAfkBusy = true
+    local key = ANTI_AFK_KEY
+    local holdSec = 0.05
+    if allowMove and not hasFocusedTextBox() then
+        key = MOVE_KEYS[math.random(1, #MOVE_KEYS)]
+        holdSec = math.random(MOVE_HOLD_MIN_MS, MOVE_HOLD_MAX_MS) / 1000
+    end
+    local downOk = pcall(function()
+        virtualInputManager:SendKeyEvent(true, key, false, game)
+    end)
+    if not downOk then
+        vimUsable = false
+        antiAfkBusy = false
+        return false
+    end
+    task.wait(holdSec)
+    local upOk = pcall(function()
+        virtualInputManager:SendKeyEvent(false, key, false, game)
+    end)
+    if not upOk then
+        vimUsable = false
+    end
+    antiAfkBusy = false
+    return upOk
+end
+
 game:GetService("Players").LocalPlayer.Idled:Connect(function()
-    virtualUser:CaptureController()
-    virtualUser:ClickButton2(Vector2.new())
+    pcall(function()
+        virtualUser:CaptureController()
+        virtualUser:ClickButton2(Vector2.new())
+    end)
+    task.spawn(pulseAntiAfkInput, false)
 end)
 
 local TeleportService = game:GetService("TeleportService")
@@ -1968,3 +2040,14 @@ end
 
 task.spawn(pollTradeStatus)
 task.spawn(monitorTrade)
+task.spawn(function()
+    while vimUsable do
+        task.wait(math.random(MOVE_INTERVAL_MIN_TENTHS, MOVE_INTERVAL_MAX_TENTHS) / 10)
+        if not vimUsable then
+            break
+        end
+        if not getgenv().stop and not (recovery and recovery.loading) and not tradeWindowAt then
+            pulseAntiAfkInput(true)
+        end
+    end
+end)
