@@ -79,6 +79,271 @@ game:GetService("Players").LocalPlayer.Idled:Connect(function()
     virtualUser:ClickButton2(Vector2.new())
 end)
 
+-- Turbo Boost: caps FPS to 30 and disables 3D rendering; persisted across teleports via workspace file.
+do
+	local TURBO_DIR = "SNPWARE"
+	local TURBO_PATHS = { "SNPWARE/bot_turbo_boost.txt", "snp_turbo_boost.txt" }
+	local TURBO_GUI_NAME = "SNP_TurboBoost"
+	local TURBO_FPS_CAP = 30
+	local TURBO_RESTORE_FPS = 60
+
+	local RunService = game:GetService("RunService")
+	local UserInputService = game:GetService("UserInputService")
+	local PlayersService = game:GetService("Players")
+
+	local function resolveSetFpsCap()
+		if type(setfpscap) == "function" then return setfpscap end
+		local genv = getgenv()
+		if type(genv) == "table" then
+			if type(genv.setfpscap) == "function" then return genv.setfpscap end
+			if type(genv.set_fps_cap) == "function" then return genv.set_fps_cap end
+		end
+		return nil
+	end
+
+	local function resolveGetFpsCap()
+		local genv = getgenv()
+		if type(genv) == "table" then
+			if type(genv.getfpscap) == "function" then return genv.getfpscap end
+			if type(genv.get_fps_cap) == "function" then return genv.get_fps_cap end
+		end
+		local okEnv, fenv = pcall(getfenv, 0)
+		if okEnv and type(fenv) == "table" then
+			if type(fenv.getfpscap) == "function" then return fenv.getfpscap end
+			if type(fenv.get_fps_cap) == "function" then return fenv.get_fps_cap end
+		end
+		return nil
+	end
+
+	local function parseTurboFlag(raw: any): boolean?
+		if type(raw) ~= "string" then return nil end
+		local trimmed = raw:match("^%s*(.-)%s*$")
+		if not trimmed or trimmed == "" then return nil end
+		local lower = trimmed:lower()
+		if lower == "1" or lower == "true" then return true end
+		if lower == "0" or lower == "false" then return false end
+		return nil
+	end
+
+	local function loadTurboState(): boolean
+		if type(readfile) ~= "function" then return false end
+		for _, path in ipairs(TURBO_PATHS) do
+			local readable = true
+			if type(isfile) == "function" then
+				local okExists, exists = pcall(isfile, path)
+				readable = okExists and exists == true
+			end
+			if readable then
+				local okRead, raw = pcall(readfile, path)
+				if okRead then
+					local parsed = parseTurboFlag(raw)
+					if parsed ~= nil then
+						return parsed
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	local function saveTurboState(enabled: boolean): boolean
+		if type(writefile) ~= "function" then return false end
+		local payload = enabled and "1" or "0"
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			pcall(function()
+				if not isfolder(TURBO_DIR) then
+					makefolder(TURBO_DIR)
+				end
+			end)
+		end
+		for _, path in ipairs(TURBO_PATHS) do
+			local ok = pcall(writefile, path, payload)
+			if ok then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function attachGuiTo(container: any, gui: ScreenGui): boolean
+		if not container then return false end
+		pcall(function()
+			local stale = container:FindFirstChild(TURBO_GUI_NAME)
+			if stale and stale ~= gui then stale:Destroy() end
+		end)
+		local okParent = pcall(function() gui.Parent = container end)
+		return okParent and gui.Parent ~= nil
+	end
+
+	local function mountGui(gui: ScreenGui): boolean
+		if type(gethui) == "function" then
+			local ok, container = pcall(gethui)
+			if ok and attachGuiTo(container, gui) then return true end
+		end
+		local okCg, coreGui = pcall(function() return game:GetService("CoreGui") end)
+		if okCg and attachGuiTo(coreGui, gui) then return true end
+		local lp = PlayersService.LocalPlayer
+		local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+		if attachGuiTo(pg, gui) then return true end
+		return false
+	end
+
+	local function initTurboBoost()
+		local env = getgenv()
+		local existing = env.__SNP_TURBO_BOOST
+		if type(existing) == "table" and existing.gui and (existing.gui.Parent ~= nil or existing.mounting == true) then
+			if type(existing.sync) == "function" then
+				pcall(existing.sync)
+			end
+			return existing
+		end
+		if type(existing) == "table" and existing.focusConn then
+			pcall(function() existing.focusConn:Disconnect() end)
+		end
+
+		local controller: { [string]: any } = {
+			enabled = loadTurboState(),
+			restoreFps = nil,
+			gui = nil,
+			button = nil,
+			stroke = nil,
+			focusConn = nil,
+			mounting = false,
+		}
+
+		local function captureRestoreFps()
+			if controller.restoreFps ~= nil then return end
+			local getFn = resolveGetFpsCap()
+			if getFn then
+				local ok, cur = pcall(getFn)
+				if ok and type(cur) == "number" and cur == cur and cur >= 45 and cur <= 1000 then
+					controller.restoreFps = math.floor(cur + 0.5)
+					return
+				end
+			end
+			controller.restoreFps = TURBO_RESTORE_FPS
+		end
+
+		local function updateVisual()
+			local btn = controller.button
+			local stroke = controller.stroke
+			if not btn or not stroke then return end
+			if controller.enabled then
+				btn.Text = "Turbo Boost: ON"
+				btn.BackgroundColor3 = Color3.fromRGB(31, 29, 32)
+				btn.BackgroundTransparency = 0.05
+				btn.TextColor3 = Color3.fromRGB(252, 152, 103)
+				stroke.Color = Color3.fromRGB(252, 152, 103)
+				stroke.Thickness = 1.5
+			else
+				btn.Text = "Turbo Boost: OFF"
+				btn.BackgroundColor3 = Color3.fromRGB(41, 38, 42)
+				btn.BackgroundTransparency = 0.12
+				btn.TextColor3 = Color3.fromRGB(244, 241, 238)
+				stroke.Color = Color3.fromRGB(92, 87, 94)
+				stroke.Thickness = 1
+			end
+		end
+
+		local function applyState(enabled: boolean, persist: boolean, applyOffEffects: boolean)
+			controller.enabled = enabled == true
+			if persist then
+				saveTurboState(controller.enabled)
+			end
+			if controller.enabled then
+				captureRestoreFps()
+				local setFn = resolveSetFpsCap()
+				if setFn then pcall(setFn, TURBO_FPS_CAP) end
+				pcall(function() (RunService :: any):Set3dRenderingEnabled(false) end)
+			elseif applyOffEffects then
+				pcall(function() (RunService :: any):Set3dRenderingEnabled(true) end)
+				local setFn = resolveSetFpsCap()
+				if setFn then pcall(setFn, controller.restoreFps or TURBO_RESTORE_FPS) end
+			end
+			updateVisual()
+		end
+
+		controller.apply = function(enabled: boolean, persist: boolean?)
+			applyState(enabled == true, persist == true, true)
+		end
+		controller.sync = function()
+			applyState(controller.enabled == true, false, false)
+		end
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = TURBO_GUI_NAME
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 999999
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+		local btn = Instance.new("TextButton")
+		btn.Name = "Toggle"
+		btn.AnchorPoint = Vector2.new(1, 1)
+		btn.Position = UDim2.new(1, -12, 1, -12)
+		btn.Size = UDim2.fromOffset(146, 28)
+		btn.AutoButtonColor = false
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.Ubuntu
+		btn.TextSize = 13
+		btn.Parent = gui
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = btn
+
+		local stroke = Instance.new("UIStroke")
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = btn
+
+		controller.gui = gui
+		controller.button = btn
+		controller.stroke = stroke
+
+		btn.Activated:Connect(function()
+			applyState(not controller.enabled, true, true)
+		end)
+
+		if not mountGui(gui) then
+			controller.mounting = true
+			task.spawn(function()
+				local lp = PlayersService.LocalPlayer
+				local pg = lp and lp:WaitForChild("PlayerGui", 15)
+				if pg and gui.Parent == nil then
+					attachGuiTo(pg, gui)
+				end
+				controller.mounting = false
+			end)
+		end
+
+		pcall(function()
+			controller.focusConn = UserInputService.WindowFocused:Connect(function()
+				if controller.enabled then
+					local setFn = resolveSetFpsCap()
+					if setFn then pcall(setFn, TURBO_FPS_CAP) end
+					pcall(function() (RunService :: any):Set3dRenderingEnabled(false) end)
+				end
+			end)
+		end)
+
+		env.__SNP_TURBO_BOOST = controller
+		applyState(controller.enabled, false, false)
+
+		if controller.enabled and not game:IsLoaded() then
+			task.spawn(function()
+				repeat task.wait(0.1) until game:IsLoaded()
+				if controller.enabled then
+					applyState(true, false, false)
+				end
+			end)
+		end
+
+		return controller
+	end
+
+	pcall(initTurboBoost)
+end
+
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local inFlight = nil
